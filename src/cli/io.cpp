@@ -494,21 +494,27 @@ Result<JsonValue> read_json_file(const std::string& path, const JsonLimits& limi
   if (!stream.is_open()) {
     return Status::error(ErrorCode::not_found, "cannot open '" + path + "' for reading");
   }
-  std::ostringstream buffer;
-  std::string chunk;
-  std::size_t total = 0;
-  while (std::getline(stream, chunk)) {
-    total += chunk.size() + 1;
-    if (total > limits.max_bytes) {
+  // The document is read in bounded chunks and refused as soon as it is over the
+  // limit. Reading it line by line held a whole line in memory before the size
+  // was checked, so a single-line document was read whole however large it was.
+  std::string text;
+  std::string chunk(std::size_t{64} * 1024, '\0');
+  for (;;) {
+    stream.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    const auto got = static_cast<std::size_t>(stream.gcount());
+    if (got == 0) {
+      break;
+    }
+    if (text.size() + got > limits.max_bytes) {
       return Status::error(ErrorCode::size_limit,
                            "'" + path + "' exceeds the maximum document size");
     }
-    buffer << chunk << '\n';
+    text.append(chunk.data(), got);
   }
   if (stream.bad()) {
     return Status::error(ErrorCode::malformed_input, "failed while reading '" + path + "'");
   }
-  auto document = parse_json(buffer.str(), limits);
+  auto document = parse_json(text, limits);
   if (!document.ok()) {
     return Status::error(document.status().code(),
                          "'" + path + "': " + document.status().message());

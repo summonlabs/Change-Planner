@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <sys/wait.h>
 #include <unistd.h>
@@ -91,7 +93,7 @@ class ChildProcess {
     return true;
   }
 
-  bool wait(int* exit_code, std::string* output) {
+  bool wait(int* exit_code, std::string* output, std::uint64_t* peak_commit = nullptr) {
     if (process_ == nullptr) {
       return false;
     }
@@ -104,6 +106,14 @@ class ChildProcess {
     WaitForSingleObject(process_, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(process_, &code);
+    if (peak_commit != nullptr) {
+      // The most memory the child ever had committed, read before its handle closes.
+      PROCESS_MEMORY_COUNTERS counters{};
+      counters.cb = sizeof(counters);
+      *peak_commit = GetProcessMemoryInfo(process_, &counters, sizeof(counters))
+                         ? static_cast<std::uint64_t>(counters.PeakPagefileUsage)
+                         : 0;
+    }
     CloseHandle(pipe_);
     CloseHandle(thread_);
     CloseHandle(process_);
@@ -160,6 +170,31 @@ std::string helper_path() {
   const std::vector<std::string>& arguments = positional_arguments();
   return arguments.size() < 2 ? std::string() : arguments[1];
 }
+
+#ifdef _WIN32
+// Writes a one-line document of `bytes` spaces, has the CLI plan from it, and
+// returns the most memory the CLI had committed while refusing it.
+std::uint64_t peak_commit_refusing(const std::string& cli, const std::string& path,
+                                   std::size_t bytes, int* exit_code) {
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const std::string block(std::size_t{1} << 20, ' ');
+    for (std::size_t written = 0; written < bytes; written += block.size()) {
+      out.write(block.data(),
+                static_cast<std::streamsize>(std::min(block.size(), bytes - written)));
+    }
+  }
+  ChildProcess child;
+  std::string output;
+  std::uint64_t peak = 0;
+  if (!child.start(cli, {"plan", "--input", path}) || !child.wait(exit_code, &output, &peak)) {
+    *exit_code = -1;
+  }
+  std::error_code ignored;
+  std::filesystem::remove(path, ignored);
+  return peak;
+}
+#endif
 
 bool wait_for_file(const std::string& path, std::uint32_t iterations) {
   for (std::uint32_t attempt = 0; attempt < iterations; ++attempt) {
@@ -356,4 +391,26 @@ CPLAN_TEST(process, torn_writes_are_rejected_by_independent_readers) {
   CPLAN_REQUIRE_OK(document);
   CPLAN_CHECK_EQ(document.value().find("unreadable")->as_uint64(), 1u);
   remove_scratch_directory(directory);
+}
+
+CPLAN_TEST(process, an_oversized_single_line_document_is_refused_without_reading_it_whole) {
+#ifdef _WIN32
+  const std::string cli = cli_path();
+  CPLAN_REQUIRE(!cli.empty());
+  const std::string directory = make_scratch_directory("process-oversized");
+  // Both documents are a single line over the 8 MiB document limit: one just
+  // over it, one eight times over.
+  int small_exit = -1;
+  int large_exit = -1;
+  const std::uint64_t small_peak =
+      peak_commit_refusing(cli, directory + "/small.json", std::size_t{9} << 20, &small_exit);
+  const std::uint64_t large_peak =
+      peak_commit_refusing(cli, directory + "/large.json", std::size_t{64} << 20, &large_exit);
+  CPLAN_CHECK_EQ(small_exit, 4);
+  CPLAN_CHECK_EQ(large_exit, 4);
+  CPLAN_CHECK(small_peak > 0);
+  // The limit bounds what is read: refusing the larger document costs no more
+  // memory than refusing the smaller one.
+  CPLAN_CHECK_LT(large_peak, small_peak + (std::uint64_t{32} << 20));
+#endif
 }
