@@ -85,12 +85,14 @@ set(CPLAN_CORE_SOURCES
   src/cli/io.cpp
   src/cli/commands.cpp)
 
+find_package(Threads REQUIRED)
 add_library(change_planner ${CPLAN_CORE_SOURCES})
 add_library(ChangePlanner::change_planner ALIAS change_planner)
 target_include_directories(change_planner
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(change_planner PUBLIC Threads::Threads)
 cplan_apply_flags(change_planner)
 set_target_properties(change_planner PROPERTIES
   POSITION_INDEPENDENT_CODE ON
@@ -180,6 +182,18 @@ if(CPLAN_BUILD_TESTS)
   set_tests_properties(cplan_process_tests PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
+  # One case for each promise that was once broken, an executable for each subject.
+  foreach(subject safety evaluate operation constraints verify objective generate graph refusal
+                  state target plan replan invalidate persist compare json codec document tools)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/test_contract_${subject}.cpp")
+      cplan_add_test(test_contract_${subject} tests/contract/test_contract_${subject}.cpp)
+      target_compile_definitions(test_contract_${subject} PRIVATE
+        CPLAN_CLI_PATH="$<TARGET_FILE:cplan_cli>"
+        CPLAN_BENCH_PATH="$<TARGET_FILE_DIR:cplan_cli>/cplan_bench")
+      add_dependencies(test_contract_${subject} cplan_cli)
+    endif()
+  endforeach()
+
   # Downstream consumer: install the package into a scratch prefix, then build
   # and run an independent project against the installed artifact.
   add_test(NAME cplan_downstream_consumer
@@ -190,6 +204,7 @@ if(CPLAN_BUILD_TESTS)
       -DCPLAN_CXX_COMPILER=${CMAKE_CXX_COMPILER}
       -DCPLAN_BUILD_TYPE=${CMAKE_BUILD_TYPE}
       -DCPLAN_ENABLE_ASAN=${CPLAN_ENABLE_ASAN}
+      "-DCPLAN_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
       -DCPLAN_CONFIG=$<CONFIG>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/downstream/run_downstream.cmake)
   set_tests_properties(cplan_downstream_consumer PROPERTIES

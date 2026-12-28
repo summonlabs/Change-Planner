@@ -1,5 +1,6 @@
 #include "change_planner/plan/objective.hpp"
 
+#include <limits>
 #include <algorithm>
 #include <set>
 
@@ -169,6 +170,13 @@ static Digest candidate_tie_break(const std::vector<Stage>& stages,
   return encoder.digest();
 }
 
+// A candidate that exceeds the range of a metric is the worst one, never a good one.
+template <class Number>
+static Number saturating_sum(Number lhs, Number rhs) {
+  return rhs > std::numeric_limits<Number>::max() - lhs ? std::numeric_limits<Number>::max()
+                                                        : static_cast<Number>(lhs + rhs);
+}
+
 ObjectiveVector evaluate_objective_vector(const std::vector<Stage>& stages,
                                           const std::vector<Step>& steps,
                                           const std::vector<DependencyEdge>& edges) {
@@ -182,7 +190,7 @@ ObjectiveVector evaluate_objective_vector(const std::vector<Stage>& stages,
       touched.insert(reference.to_string());
     }
     if (step.operation.requires_maintenance_window()) {
-      maintenance_duration += step.estimated_duration.value();
+      maintenance_duration = saturating_sum(maintenance_duration, step.estimated_duration.value());
     }
   }
   for (const Stage& stage : stages) {
@@ -190,7 +198,7 @@ ObjectiveVector evaluate_objective_vector(const std::vector<Stage>& stages,
     for (const StepId& step_id : stage.steps) {
       for (const Step& step : steps) {
         if (step.id == step_id) {
-          stage_risk += step.risk.value();
+          stage_risk = saturating_sum(stage_risk, step.risk.value());
           break;
         }
       }

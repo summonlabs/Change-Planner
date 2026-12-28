@@ -45,11 +45,14 @@ void report_note(const std::string& message) {
 
 int run_all(int argc, char** argv) {
   std::string filter;
+  std::string exact_case;
   bool list_only = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
     if (argument.rfind("--filter=", 0) == 0) {
       filter = argument.substr(9);
+    } else if (argument == "--case" && i + 1 < argc) {
+      exact_case = argv[++i];
     } else if (argument == "--list") {
       list_only = true;
     } else if (argument == "--verbose") {
@@ -66,6 +69,9 @@ int run_all(int argc, char** argv) {
   for (const TestCase& test : registry()) {
     const std::string full = test.suite + "." + test.name;
     if (!filter.empty() && full.find(filter) == std::string::npos) {
+      continue;
+    }
+    if (!exact_case.empty() && test.name != exact_case) {
       continue;
     }
     selected.push_back(test);

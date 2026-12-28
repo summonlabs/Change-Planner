@@ -51,14 +51,17 @@ Dependencies point downward only. `core` and `model` never depend on `plan`,
    graph: structural prerequisites (drain before removal or maintenance, device
    before link, link before route, route before binding, unbinding before route
    removal), write/write and write/read conflicts, per-domain serialization of
-   out-of-service transitions, and contract-forbidden concurrency.
-8. **Scheduling search.** A bounded, deterministic depth-first search over step
-   orderings applies one step at a time, checking preconditions, applying the
-   operation and re-checking the whole invariant set. Ready steps are ordered by
-   the candidate strategy; symmetry reduction skips a ready step that is provably
-   independent of an already-tried candidate (they commute and neither reads what
-   the other writes, so a solution starting with one can be rotated to start with
-   the other).
+   out-of-service transitions, and contract-forbidden concurrency. A conflict edge
+   keeps two steps out of one stage; its direction is the order that was proven
+   safe.
+8. **Scheduling search.** A bounded, deterministic search over step orderings
+   applies one step at a time, checking preconditions, applying the operation and
+   re-checking the whole invariant set. Every candidate strategy first follows its
+   own ordering without looking back. When none of them reaches the target, an
+   exact depth-first search obeys structural prerequisites only, remembers the sets
+   of applied steps from which nothing leads to the target, and runs steps that can
+   never make a state less safe first. Only when it is exhausted does the planner
+   claim that no safe ordering exists.
 9. **Stage compression.** The verified linear order is compressed into maximal
    stages. A step joins the current stage only if exhaustive permutation replay
    proves that every interleaving of the enlarged stage keeps all invariants,
@@ -99,12 +102,11 @@ preconditions or invariants that stopped them, the alternatives the search
 rejected, and - for ordering failures - a *minimal* blocking set of declared
 obligations.
 
-The blocking set is computed by iteratively disabling enabled constraint items
-and re-running a single-strategy planning attempt until planning becomes
-possible, then re-enabling every item that is not needed. The result is
-irreducible: removing any single reported obligation no longer unblocks the plan.
-If no single obligation unblocks it, the refusal says so explicitly and reports
-the structural cause instead.
+The blocking set is computed by disabling every enabled constraint item and
+re-running a single-strategy planning attempt, then re-enabling every item that is
+not needed. The result is irreducible: removing any single reported obligation no
+longer unblocks the plan. If the plan stays impossible without any obligation, the
+refusal says so explicitly and reports the structural cause instead.
 
 ## Replanning
 
@@ -126,8 +128,8 @@ inputs it was bound to.
 and returns the first dimension that fails: authority, incarnation, epoch,
 capability (growth or shrink), governing policy, topology drift, target intent,
 or planning instant. Topology and target drift are measured from a compact
-fingerprint set stored in the plan (per-entity content digests plus capacity and
-active-demand totals), so drift is quantifiable within the tolerances declared in
+fingerprint set stored in the plan (content digests per entity, policies and
+configuration entries included, plus capacity and active-demand totals), so drift is quantifiable within the tolerances declared in
 the governing constraints. Policy changes carry no tolerance by design.
 
 ## Persistence

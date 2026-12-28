@@ -150,9 +150,9 @@ plan plan-ladder-42 generation 1 (initial lineage)
   planning instant: 1000000000
   topology generation: 11, authority 'fabric-authority' generation 3
   objective: stages=2 risk=100 churn=5 maintenance=0ns
-  verification digest: 6cbdb80a2a54729db4db7aeb607401d1fce65746cf3885183b13f023f6b350d6
-  content digest:      24bed3ee4377bf6bdeb516eeb4838ded4116007c4c9d22bdc8f04da13f51e6e3
-  stage 0 (stage-width-bound, 20 verified interleaving(s)):
+  verification digest: e7f916a1e65dfd810593b372e3a4b4aa6e8179676930120ed07c2c7eb2931513
+  content digest:      38678631d1fd68ba9f3d50e361c888846606a1c4614411cb34eeb54e92819d4f
+  stage 0 (stage-width-bound, 24 verified interleaving(s)):
     - step-1733db7eea8b875d8ab43c8c policy-bind p-change-window scope=global value=maintenance-window-mandatory reason=target-ensure
     - step-1be6c442fac955ff7b983386 link-set-capacity l-a1 ep-a--mid-1 capacity=15000 reason=target-capacity
     - step-4f88082fd1d7e6a92d2b69d2 link-set-capacity l-1b mid-1--ep-b capacity=15000 reason=target-capacity

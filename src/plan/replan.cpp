@@ -126,8 +126,11 @@ Refusal make_refusal(const PlanRequest& request, RefusalCode code, std::string s
 
 // Fences an observed execution against the plan it claims to describe. Every
 // identity, generation, attempt and incarnation must line up before the
-// observation is allowed to influence a new plan.
-Result<void> fence_observation(const Plan& prior, const ObservedExecution& observed) {
+// observation is allowed to influence a new plan. The inputs that are rebased
+// onto the observation must have been valid for it: a rebase moves intent and
+// evidence to a newer generation, not to another authority or incarnation.
+Result<void> fence_observation(const Plan& prior, const ObservedExecution& observed,
+                               const PlanRequest& base_request) {
   if (!(observed.plan_id == prior.id)) {
     return Status::error(ErrorCode::not_found,
                          "observed execution refers to plan '" + observed.plan_id.str() +
@@ -139,6 +142,20 @@ Result<void> fence_observation(const Plan& prior, const ObservedExecution& obser
                              std::to_string(observed.plan_generation.value()) +
                              " but the supplied plan is generation " +
                              std::to_string(prior.generation.value()));
+  }
+  if (!(observed.observed_state.authority == prior.binding.authority)) {
+    return Status::error(ErrorCode::stale_authority,
+                         "observed state belongs to authority '" +
+                             observed.observed_state.authority.str() +
+                             "' but the plan was computed under authority '" +
+                             prior.binding.authority.str() + "'");
+  }
+  if (!(base_request.target.authority == prior.binding.authority)) {
+    return Status::error(ErrorCode::stale_authority,
+                         "target intent belongs to authority '" +
+                             base_request.target.authority.str() +
+                             "' but the plan was computed under authority '" +
+                             prior.binding.authority.str() + "'");
   }
   if (observed.authority_generation < prior.binding.authority_generation) {
     return Status::error(ErrorCode::stale_authority,
@@ -161,16 +178,87 @@ Result<void> fence_observation(const Plan& prior, const ObservedExecution& obser
                              " but the plan belongs to incarnation " +
                              std::to_string(prior.binding.boot_incarnation.value()));
   }
+  if (!(observed.observed_state.boot_incarnation == prior.binding.boot_incarnation)) {
+    return Status::error(ErrorCode::stale_incarnation,
+                         "observed state belongs to boot incarnation " +
+                             std::to_string(observed.observed_state.boot_incarnation.value()) +
+                             " but the plan belongs to incarnation " +
+                             std::to_string(prior.binding.boot_incarnation.value()));
+  }
+  if (!(base_request.evidence.boot_incarnation == prior.binding.boot_incarnation)) {
+    return Status::error(ErrorCode::stale_incarnation,
+                         "capability evidence belongs to boot incarnation " +
+                             std::to_string(base_request.evidence.boot_incarnation.value()) +
+                             " but the plan belongs to incarnation " +
+                             std::to_string(prior.binding.boot_incarnation.value()));
+  }
+  if (observed.observed_state.epoch < prior.binding.epoch) {
+    return Status::error(ErrorCode::stale_generation,
+                         "observed state was taken in epoch " +
+                             std::to_string(observed.observed_state.epoch.value()) +
+                             " which predates the plan epoch " +
+                             std::to_string(prior.binding.epoch.value()));
+  }
+  // The epoch of the document itself is optional; zero means that it is not stated.
+  if (observed.observed_epoch.value() != 0 &&
+      !(observed.observed_epoch == observed.observed_state.epoch)) {
+    return Status::error(ErrorCode::stale_generation,
+                         "observed execution epoch " +
+                             std::to_string(observed.observed_epoch.value()) +
+                             " disagrees with the observed state epoch " +
+                             std::to_string(observed.observed_state.epoch.value()));
+  }
   CPLAN_TRY(observed.validate());
   return Status::success();
 }
 
+// The compensation of one partially applied step.
+struct PlannedCompensation {
+  const Step* prior{nullptr};
+  Operation operation;
+  StepId id;
+};
+
+// Whether the effect a compensation would undo is absent from the observed state
+// already: nothing was created that could be removed, or nothing was removed that
+// could be created again.
+bool nothing_to_compensate(const CurrentStateSnapshot& state, const Operation& inverse) {
+  const Device* device = state.find_device(inverse.device);
+  const Link* link = state.find_link(inverse.link);
+  const bool device_exists = device != nullptr && device->spec.state != EntityState::removed;
+  const bool link_exists = link != nullptr && link->state != EntityState::removed;
+  switch (inverse.kind) {
+    case OperationKind::device_add:
+      return device_exists;
+    case OperationKind::device_remove:
+      return !device_exists;
+    case OperationKind::link_add:
+      return link_exists;
+    case OperationKind::link_remove:
+      return !link_exists;
+    case OperationKind::route_add:
+      return state.find_route(inverse.route) != nullptr;
+    case OperationKind::route_remove:
+      return state.find_route(inverse.route) == nullptr;
+    case OperationKind::workload_add:
+      return state.find_workload(inverse.workload) != nullptr;
+    case OperationKind::workload_remove:
+      return state.find_workload(inverse.workload) == nullptr;
+    case OperationKind::policy_unbind:
+      return state.find_policy(inverse.policy) == nullptr;
+    case OperationKind::config_clear:
+      return state.find_config(inverse.device, inverse.config_key) == nullptr;
+    default:
+      return false;
+  }
+}
+
 // Steps that were observed partially applied and whose compensation is known are
-// compensated before the continuation is attempted.
-std::vector<const Step*> steps_to_compensate(const Plan& prior,
-                                             const ObservedExecution& observed,
-                                             bool compensate_partial) {
-  std::vector<const Step*> result;
+// compensated before the continuation is attempted, the latest stage first.
+std::vector<PlannedCompensation> steps_to_compensate(const Plan& prior,
+                                                     const ObservedExecution& observed,
+                                                     bool compensate_partial) {
+  std::vector<PlannedCompensation> result;
   if (!compensate_partial) {
     return result;
   }
@@ -183,60 +271,130 @@ std::vector<const Step*> steps_to_compensate(const Plan& prior,
       continue;
     }
     if (!step->compensation.available ||
-        step->compensation.kind != CompensationKind::inverse) {
+        step->compensation.kind != CompensationKind::inverse ||
+        nothing_to_compensate(observed.observed_state, step->compensation.inverse)) {
       continue;
     }
-    result.push_back(step);
+    PlannedCompensation planned;
+    planned.prior = step;
+    planned.operation = step->compensation.inverse;
+    planned.operation.reason_code = "compensate:" + step->id.str();
+    planned.id = step_id_for(planned.operation);
+    result.push_back(std::move(planned));
   }
   std::sort(result.begin(), result.end(),
-            [](const Step* lhs, const Step* rhs) { return lhs->id < rhs->id; });
+            [](const PlannedCompensation& lhs, const PlannedCompensation& rhs) {
+              if (!(lhs.prior->stage == rhs.prior->stage)) {
+                return rhs.prior->stage < lhs.prior->stage;
+              }
+              return lhs.id < rhs.id;
+            });
   return result;
 }
 
 struct PrependOutcome {
   bool ok{false};
   Plan plan;
+  RefusalCode code{RefusalCode::no_safe_ordering};
+  std::string summary{"compensation-unsafe"};
   std::string message;
 };
 
-// Inserts a verified compensation stage in front of a generated continuation
-// plan, re-indexing stages and re-verifying the result.
+// The state the continuation starts from once every compensation was applied.
+// Windows and obligations are not judged here: the instant is not settled yet,
+// and prepend_compensations checks them.
+Result<CurrentStateSnapshot> compensated_state(const PlanRequest& request,
+                                               const std::vector<PlannedCompensation>& compensate) {
+  const EvaluationContext evaluation{request.planning_instant, nullptr, &request.evidence,
+                                     &request.state};
+  CurrentStateSnapshot state = request.state;
+  for (const PlannedCompensation& planned : compensate) {
+    auto applied = apply_operation(state, planned.operation, evaluation);
+    if (!applied.ok()) {
+      return Status::error(applied.status().code(),
+                           "compensation step '" + planned.id.str() +
+                               "' cannot be applied to the observed state: " +
+                               applied.status().to_string());
+    }
+    state = applied.value().state;
+  }
+  return state;
+}
+
+// A device that would execute the compensation and lacks the capability for it.
+const Device* unsupported_subject(const PlanRequest& request, const CurrentStateSnapshot& state,
+                                  const Operation& operation) {
+  const ChangeCapability required = operation.required_capability();
+  for (const DeviceId& subject : operation.capability_subjects(state)) {
+    const Device* device = state.find_device(subject);
+    if (device == nullptr) {
+      continue;
+    }
+    CapabilitySet supported = device->spec.capabilities;
+    if (request.constraints.enforced(ConstraintKind::capability_evidence)) {
+      const CapabilityEvidence* evidence = request.evidence.find(subject);
+      supported = evidence == nullptr ? CapabilitySet()
+                                      : supported.intersect(evidence->capabilities);
+    }
+    if (required != ChangeCapability::none && !supported.has(required)) {
+      return device;
+    }
+  }
+  return nullptr;
+}
+
+// Inserts verified compensation stages in front of a continuation that was
+// planned from the compensated state, re-indexes its stages, binds the result to
+// the observed state and re-verifies it as a whole.
 PrependOutcome prepend_compensations(const Plan& continuation, const PlanRequest& request,
-                                     const std::vector<const Step*>& compensate) {
+                                     const std::vector<PlannedCompensation>& compensate) {
   PrependOutcome outcome;
   Plan plan = continuation;
-  std::vector<Step> compensation_steps;
-  std::vector<StepId> compensation_ids;
-  for (const Step* prior_step : compensate) {
+  PlanRequest bound = request;
+  bound.planning_instant = continuation.planning_instant;
+  plan.binding = bound.binding();
+  plan.request_digest = bound.request_digest();
+
+  // Compensations are applied in the reverse order of the stages they undo; those
+  // of one stage form a stage again, within the width bound.
+  const EvaluationContext evaluation{bound.planning_instant, &bound.constraints, &bound.evidence,
+                                     &bound.state};
+  std::vector<Stage> stages;
+  std::vector<Step> steps;
+  CurrentStateSnapshot state = bound.state;
+  CurrentStateSnapshot entry = state;
+  for (std::size_t position = 0; position < compensate.size(); ++position) {
+    const PlannedCompensation& planned = compensate[position];
+    if (stages.empty() || stages.back().steps.size() >= bound.limits.max_stage_width ||
+        !(compensate[position - 1].prior->stage == planned.prior->stage)) {
+      Stage stage;
+      stage.index = StageIndex(static_cast<std::uint32_t>(stages.size()));
+      stage.rationale_code = "compensate-partially-applied-steps";
+      stages.push_back(std::move(stage));
+      entry = state;
+    }
+    if (const Device* device = unsupported_subject(bound, entry, planned.operation)) {
+      outcome.code = RefusalCode::capability_missing;
+      outcome.summary = "capability-unsupported";
+      outcome.message = "device '" + device->id.str() + "' does not support capability '" +
+                        std::string(to_string(planned.operation.required_capability())) +
+                        "' required by compensation step '" + planned.id.str() + "'";
+      return outcome;
+    }
     Step step;
-    step.operation = prior_step->compensation.inverse;
-    step.operation.reason_code = "compensate:" + prior_step->id.str();
-    step.risk = prior_step->risk;
-    step.estimated_duration = prior_step->estimated_duration;
-    step.id = step_id_for(step.operation);
-    step.stage = StageIndex(0);
-    step.compensation = derive_compensation(request.state, step.operation,
-                                            EvaluationContext{request.planning_instant,
-                                                              &request.constraints,
-                                                              &request.evidence,
-                                                              &request.state});
+    step.id = planned.id;
+    step.stage = stages.back().index;
+    step.operation = planned.operation;
+    step.risk = planned.prior->risk;
+    step.estimated_duration = planned.prior->estimated_duration;
+    step.preconditions = derive_preconditions(entry, step.operation, evaluation);
+    step.postconditions = derive_postconditions(entry, step.operation, evaluation);
+    step.compensation = derive_compensation(entry, step.operation, evaluation);
     step.justification = continuation.justification;
     step.justification.rationale_code = "compensate-partial-step";
     step.justification.notes.clear();
     step.justification.notes.push_back("compensates partially applied step '" +
-                                       prior_step->id.str() + "'");
-    compensation_steps.push_back(std::move(step));
-  }
-  std::sort(compensation_steps.begin(), compensation_steps.end(),
-            [](const Step& lhs, const Step& rhs) { return lhs.id < rhs.id; });
-
-  // Preconditions and postconditions are derived from the observed state for the
-  // compensation steps, applied in canonical order.
-  CurrentStateSnapshot state = request.state;
-  const EvaluationContext evaluation{request.planning_instant, &request.constraints,
-                                     &request.evidence, &request.state};
-  for (Step& step : compensation_steps) {
-    step.preconditions = derive_preconditions(state, step.operation, evaluation);
+                                       planned.prior->id.str() + "'");
     auto applied = apply_operation(state, step.operation, evaluation);
     if (!applied.ok()) {
       outcome.message = "compensation step '" + step.id.str() +
@@ -245,7 +403,6 @@ PrependOutcome prepend_compensations(const Plan& continuation, const PlanRequest
       return outcome;
     }
     state = applied.value().state;
-    step.postconditions = derive_postconditions(request.state, step.operation, evaluation);
     for (const Violation& violation : check_invariants(state, evaluation)) {
       if (violation.severity == Severity::violation) {
         outcome.message = "compensating step '" + step.id.str() +
@@ -253,33 +410,40 @@ PrependOutcome prepend_compensations(const Plan& continuation, const PlanRequest
         return outcome;
       }
     }
-    compensation_ids.push_back(step.id);
+    stages.back().steps.push_back(step.id);
+    steps.push_back(std::move(step));
   }
 
-  const StageIndex shift(1);
+  // verify_plan below replays every interleaving of these stages.
+  for (Stage& stage : stages) {
+    const auto interleavings =
+        checked_factorial(static_cast<std::uint32_t>(stage.steps.size()));
+    if (!interleavings.ok()) {
+      outcome.message = interleavings.status().to_string();
+      return outcome;
+    }
+    stage.verified_permutations = interleavings.value();
+    stage.verified_applications = interleavings.value() * stage.steps.size();
+  }
+
+  const std::uint32_t shift = static_cast<std::uint32_t>(stages.size());
   for (Stage& stage : plan.stages) {
-    stage.index = StageIndex(stage.index.value() + shift.value());
+    stage.index = StageIndex(stage.index.value() + shift);
   }
   for (Step& step : plan.steps) {
-    step.stage = StageIndex(step.stage.value() + shift.value());
+    step.stage = StageIndex(step.stage.value() + shift);
   }
-  Stage compensation_stage;
-  compensation_stage.index = StageIndex(0);
-  compensation_stage.steps = compensation_ids;
-  compensation_stage.rationale_code = "compensate-partially-applied-steps";
-  compensation_stage.verified_permutations = 1;
-  compensation_stage.verified_applications = compensation_ids.size();
-  plan.stages.insert(plan.stages.begin(), compensation_stage);
-  for (Step& step : compensation_steps) {
-    plan.steps.insert(plan.steps.begin(), step);
-  }
-  for (const Step& compensation : compensation_steps) {
+  const std::size_t compensations = steps.size();
+  plan.stages.insert(plan.stages.begin(), stages.begin(), stages.end());
+  plan.steps.insert(plan.steps.begin(), steps.begin(), steps.end());
+  for (std::size_t position = 0; position < compensations; ++position) {
+    const Step& compensation = plan.steps[position];
+    const std::vector<EntityRef> left = compensation.operation.write_set();
     for (const Step& step : plan.steps) {
-      if (step.stage.value() == 0) {
+      if (!(compensation.stage < step.stage)) {
         continue;
       }
-      const std::vector<EntityRef>& left = compensation.operation.write_set();
-      const std::vector<EntityRef>& right = step.operation.write_set();
+      const std::vector<EntityRef> right = step.operation.write_set();
       bool intersects = false;
       for (const EntityRef& reference : left) {
         if (std::find(right.begin(), right.end(), reference) != right.end()) {
@@ -306,7 +470,7 @@ PrependOutcome prepend_compensations(const Plan& continuation, const PlanRequest
     outcome.message = "compensated plan is structurally invalid: " + structure.to_string();
     return outcome;
   }
-  const VerificationReport report = verify_plan(plan, request, true);
+  const VerificationReport report = verify_plan(plan, bound, true);
   if (!report.ok) {
     outcome.message = "compensated plan failed verification: " + report.explain();
     return outcome;
@@ -341,7 +505,9 @@ PlanRequest replan_request_for(const Plan& prior, const ObservedExecution& obser
   request.lineage.observed_attempt = observed.attempt;
   request.lineage.observed_execution_digest = observed.digest();
   request.label = options.label.empty() ? base_request.label : options.label;
-  request.generation = prior.generation;
+  // An exhausted counter never wraps: replan and build_rollback_plan refuse it.
+  const auto next_generation = checked_increment(prior.generation);
+  request.generation = next_generation.ok() ? next_generation.value() : prior.generation;
   return request;
 }
 
@@ -349,9 +515,62 @@ PlanRequest rollback_request_for(const Plan& prior, const ObservedExecution& obs
                                  const PlanRequest& base_request,
                                  const ReplanningOptions& options) {
   PlanRequest request = replan_request_for(prior, observed, base_request, options);
-  request.target = target_from_state(base_request.state,
-                                     TargetRevision(base_request.target.revision.value() + 1),
-                                     "rollback-to-plan-origin");
+  const auto next_revision = checked_increment(base_request.target.revision);
+  request.target = target_from_state(
+      base_request.state, next_revision.ok() ? next_revision.value() : base_request.target.revision,
+      "rollback-to-plan-origin");
+  // The pre-plan state is the target: what it does not contain is removed again.
+  const CurrentStateSnapshot& origin = base_request.state;
+  for (const Device& device : observed.observed_state.devices) {
+    if (device.spec.state != EntityState::removed && origin.find_device(device.id) == nullptr) {
+      DesiredDevice desired;
+      desired.action = DesiredAction::remove;
+      desired.id = device.id;
+      request.target.devices.push_back(std::move(desired));
+    }
+  }
+  for (const Link& link : observed.observed_state.links) {
+    if (link.state != EntityState::removed && origin.find_link(link.id) == nullptr) {
+      DesiredLink desired;
+      desired.action = DesiredAction::remove;
+      desired.id = link.id;
+      request.target.links.push_back(std::move(desired));
+    }
+  }
+  for (const Route& route : observed.observed_state.routes) {
+    if (origin.find_route(route.id) == nullptr) {
+      DesiredRoute desired;
+      desired.action = DesiredAction::remove;
+      desired.id = route.id;
+      request.target.routes.push_back(std::move(desired));
+    }
+  }
+  for (const Workload& workload : observed.observed_state.workloads) {
+    if (origin.find_workload(workload.id) == nullptr) {
+      DesiredWorkload desired;
+      desired.action = DesiredAction::remove;
+      desired.id = workload.id;
+      request.target.workloads.push_back(std::move(desired));
+    }
+  }
+  for (const PolicyObject& policy : observed.observed_state.policies) {
+    if (origin.find_policy(policy.id) == nullptr) {
+      DesiredPolicy desired;
+      desired.action = DesiredAction::remove;
+      desired.id = policy.id;
+      request.target.policies.push_back(std::move(desired));
+    }
+  }
+  for (const ConfigEntry& entry : observed.observed_state.configs) {
+    if (origin.find_config(entry.device, entry.key) == nullptr) {
+      DesiredConfig desired;
+      desired.action = DesiredAction::remove;
+      desired.device = entry.device;
+      desired.key = entry.key;
+      request.target.configs.push_back(std::move(desired));
+    }
+  }
+  request.target.canonicalize();
   request.target.based_on_generation = observed.observed_state.topology_generation;
   request.target.based_on_epoch = observed.observed_state.epoch;
   request.target.authority = observed.observed_state.authority;
@@ -364,7 +583,7 @@ PlanRequest rollback_request_for(const Plan& prior, const ObservedExecution& obs
 PlanResult replan(const Plan& prior, const ObservedExecution& observed,
                   const PlanRequest& base_request, const ReplanningOptions& options) {
   PlanDiagnostics diagnostics;
-  const Status fence = fence_observation(prior, observed);
+  const Status fence = fence_observation(prior, observed, base_request);
   if (!fence.ok()) {
     return PlanResult::from_refusal(
         make_refusal(base_request, RefusalCode::stale_input, "observation-fenced",
@@ -381,19 +600,45 @@ PlanResult replan(const Plan& prior, const ObservedExecution& observed,
                      next_generation.status().to_string()),
         diagnostics);
   }
-  request.generation = next_generation.value();
 
-  // The observation is bound to the plan generation it describes: a caller
-  // cannot claim to have executed a different attempt of the same plan.
-  for (const StepObservation& observation : observed.observations) {
-    if (prior.find_step(observation.step) == nullptr) {
-      // Unknown steps are ignored rather than trusted; they are reported.
-      continue;
+  // The continuation is planned from the state its compensations lead to, so the
+  // effect of every compensated step is attempted again.
+  const std::vector<PlannedCompensation> compensate =
+      steps_to_compensate(prior, observed, options.compensate_partial_steps);
+  PlanRequest continuation = request;
+  if (!compensate.empty()) {
+    const EvaluationContext evaluation{request.planning_instant, &request.constraints,
+                                       &request.evidence, &request.state};
+    for (const Violation& violation : check_invariants(request.state, evaluation)) {
+      if (violation.severity != Severity::violation) {
+        continue;
+      }
+      // An unsafe observed state is refused as such, not as an unsafe compensation.
+      PlanResult unsafe = generate_plan(request, StopToken{});
+      if (!unsafe.ok()) {
+        return unsafe;
+      }
+      break;
     }
+    auto compensated = compensated_state(request, compensate);
+    if (!compensated.ok()) {
+      return PlanResult::from_refusal(
+          make_refusal(request, RefusalCode::no_safe_ordering, "compensation-unsafe",
+                       compensated.status().message()),
+          diagnostics);
+    }
+    continuation.state = std::move(compensated.value());
   }
 
-  PlanResult result = generate_plan(request, StopToken{});
+  PlanResult result = generate_plan(continuation, StopToken{});
   diagnostics = result.diagnostics;
+  if (!result.ok() && !compensate.empty()) {
+    // The caller supplied the observed state, so the refusal is bound to it.
+    Refusal refusal = result.refusal();
+    refusal.binding = request.binding();
+    refusal.request_digest = request.request_digest();
+    return PlanResult::from_refusal(std::move(refusal), diagnostics);
+  }
 
   if (result.ok()) {
     result.outcome = [&]() {
@@ -404,7 +649,13 @@ PlanResult replan(const Plan& prior, const ObservedExecution& observed,
       std::size_t failed = 0;
       std::size_t unknown = 0;
       std::size_t partial = 0;
+      std::size_t foreign = 0;
       for (const StepObservation& observation : observed.observations) {
+        if (prior.find_step(observation.step) == nullptr) {
+          // Unknown steps are ignored rather than trusted; they are reported.
+          ++foreign;
+          continue;
+        }
         switch (observation.outcome) {
           case StepOutcome::succeeded:
             ++succeeded;
@@ -427,6 +678,11 @@ PlanResult replan(const Plan& prior, const ObservedExecution& observed,
           ": " + std::to_string(succeeded) + " step(s) reported succeeded, " +
           std::to_string(failed) + " failed, " + std::to_string(unknown) + " unknown, " +
           std::to_string(partial) + " partially applied");
+      if (foreign != 0) {
+        plan.justification.notes.push_back(
+            "ignored " + std::to_string(foreign) +
+            " observation(s) of steps that are not part of the prior plan");
+      }
       plan.justification.notes.push_back(
           "no prior step effect is assumed: the continuation was derived from the observed "
           "authoritative state");
@@ -439,28 +695,20 @@ PlanResult replan(const Plan& prior, const ObservedExecution& observed,
     }();
   }
 
-  if (result.ok()) {
-    const std::vector<const Step*> compensate =
-        steps_to_compensate(prior, observed, options.compensate_partial_steps);
-    if (!compensate.empty()) {
-      PrependOutcome prepended = prepend_compensations(result.plan(), request, compensate);
-      if (!prepended.ok) {
-        return PlanResult::from_refusal(
-            make_refusal(request, RefusalCode::no_safe_ordering, "compensation-unsafe",
-                         prepended.message),
-            diagnostics);
-      }
-      prepended.plan.lineage = request.lineage;
-      prepended.plan.label = request.label;
-      prepended.plan.justification.notes = result.plan().justification.notes;
-      prepended.plan.justification.notes.push_back(
-          "compensated " + std::to_string(compensate.size()) +
-          " partially applied step(s) before continuing");
-      PlanResult replanned;
-      replanned.outcome = std::move(prepended.plan);
-      replanned.diagnostics = diagnostics;
-      return replanned;
+  if (!compensate.empty()) {
+    PrependOutcome prepended = prepend_compensations(result.plan(), request, compensate);
+    if (!prepended.ok) {
+      return PlanResult::from_refusal(
+          make_refusal(request, prepended.code, prepended.summary, prepended.message),
+          diagnostics);
     }
+    prepended.plan.justification.notes.push_back(
+        "compensated " + std::to_string(compensate.size()) +
+        " partially applied step(s) before continuing");
+    PlanResult replanned;
+    replanned.outcome = std::move(prepended.plan);
+    replanned.diagnostics = diagnostics;
+    return replanned;
   }
   return result;
 }
@@ -469,7 +717,7 @@ PlanResult build_rollback_plan(const Plan& prior, const ObservedExecution& obser
                                const PlanRequest& base_request,
                                const ReplanningOptions& options) {
   PlanDiagnostics diagnostics;
-  const Status fence = fence_observation(prior, observed);
+  const Status fence = fence_observation(prior, observed, base_request);
   if (!fence.ok()) {
     return PlanResult::from_refusal(
         make_refusal(base_request, RefusalCode::stale_input, "observation-fenced",
@@ -493,7 +741,13 @@ PlanResult build_rollback_plan(const Plan& prior, const ObservedExecution& obser
                      next_generation.status().to_string()),
         diagnostics);
   }
-  request.generation = next_generation.value();
+  const auto next_revision = checked_increment(base_request.target.revision);
+  if (!next_revision.ok()) {
+    return PlanResult::from_refusal(
+        make_refusal(request, RefusalCode::search_limit_exceeded, "revision-exhausted",
+                     next_revision.status().to_string()),
+        diagnostics);
+  }
 
   PlanResult result = generate_plan(request, StopToken{});
   if (result.ok()) {

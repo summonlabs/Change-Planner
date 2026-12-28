@@ -33,6 +33,10 @@ std::string VerificationReport::explain() const {
 
 namespace {
 
+// The widest stage a plan may claim. The planner accepts no larger limit, because
+// every interleaving of a stage is replayed.
+constexpr std::size_t kMaxStageWidth = 5;
+
 std::vector<std::size_t> identity_permutation(std::size_t size) {
   std::vector<std::size_t> order(size);
   for (std::size_t i = 0; i < size; ++i) {
@@ -94,21 +98,22 @@ VerificationReport verify_plan(const Plan& plan, const PlanRequest& request,
       }
       steps.push_back(step);
     }
-    std::vector<std::size_t> order = identity_permutation(steps.size());
-    std::sort(order.begin(), order.end(), [&steps](std::size_t lhs, std::size_t rhs) {
-      return steps[lhs]->id < steps[rhs]->id;
-    });
+    // The enumeration below runs from the first permutation to the last one, so it has
+    // to start with ascending slots: the steps are put in order, not their slots.
+    std::sort(steps.begin(), steps.end(),
+              [](const Step* lhs, const Step* rhs) { return lhs->id < rhs->id; });
 
-    auto limit = checked_factorial(static_cast<std::uint32_t>(steps.size()));
-    if (!limit.ok()) {
-      report.message = limit.status().to_string();
+    if (steps.size() > kMaxStageWidth) {
+      report.message = "stage has " + std::to_string(steps.size()) +
+                       " steps; the interleavings of more than " +
+                       std::to_string(kMaxStageWidth) + " steps are never proven";
       report.failing_stage = stage.index;
       return report;
     }
 
     Digest expected;
     bool have_expected = false;
-    std::vector<std::size_t> permutation = order;
+    std::vector<std::size_t> permutation = identity_permutation(steps.size());
     std::uint64_t permutation_index = 0;
     while (true) {
       ++permutation_index;
@@ -218,10 +223,15 @@ Result<CurrentStateSnapshot> replay_prefix(const Plan& plan, const PlanRequest& 
   const EvaluationContext evaluation{plan.planning_instant, &request.constraints,
                                      &request.evidence, &request.state};
   CurrentStateSnapshot state = request.state;
+  std::set<StepId> applied_steps;
   for (const StepId& step_id : steps) {
     const Step* step = plan.find_step(step_id);
     if (step == nullptr) {
       return Status::error(ErrorCode::not_found, "step '" + step_id.str() + "' is not in the plan");
+    }
+    if (!applied_steps.insert(step_id).second) {
+      return Status::error(ErrorCode::duplicate_identity,
+                           "step '" + step_id.str() + "' is applied more than once");
     }
     for (const Condition& condition : step->preconditions) {
       auto satisfied = evaluate_condition(state, condition, evaluation);
@@ -239,6 +249,17 @@ Result<CurrentStateSnapshot> replay_prefix(const Plan& plan, const PlanRequest& 
       return applied.status();
     }
     state = applied.value().state;
+    for (const Condition& condition : step->postconditions) {
+      auto satisfied = evaluate_condition(state, condition, evaluation);
+      if (!satisfied.ok()) {
+        return satisfied.status();
+      }
+      if (!satisfied.value()) {
+        return Status::error(ErrorCode::unsafe_transition,
+                             "postcondition does not hold after step '" + step_id.str() +
+                                 "': " + condition.to_string());
+      }
+    }
     for (const Violation& violation : check_invariants(state, evaluation)) {
       if (violation.severity == Severity::violation) {
         if (violations != nullptr) {

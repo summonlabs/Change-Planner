@@ -1,12 +1,17 @@
 #include "change_planner/cli/commands.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <exception>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "change_planner/cli/io.hpp"
+#include "change_planner/core/utf8.hpp"
 #include "change_planner/persist/artifact.hpp"
 #include "change_planner/plan/graph.hpp"
 #include "change_planner/version.hpp"
@@ -40,6 +45,10 @@ struct Arguments {
     const auto entry = options.find(key);
     return entry == options.end() ? fallback : entry->second;
   }
+  // A switch such as --window-shift. `--window-shift=false` leaves it off.
+  [[nodiscard]] bool enabled(const std::string& key) const {
+    return has(key) && get(key) != "false";
+  }
 };
 
 Result<Arguments> parse_arguments(const std::vector<std::string>& arguments) {
@@ -51,19 +60,99 @@ Result<Arguments> parse_arguments(const std::vector<std::string>& arguments) {
       continue;
     }
     const std::size_t separator = token.find('=');
+    std::string key = token.substr(2);
+    std::string value = "true";
     if (separator != std::string::npos) {
-      parsed.options[token.substr(2, separator - 2)] = token.substr(separator + 1);
-      continue;
-    }
-    const std::string key = token.substr(2);
-    if (i + 1 < arguments.size() && arguments[i + 1].rfind("--", 0) != 0) {
-      parsed.options[key] = arguments[i + 1];
+      key = token.substr(2, separator - 2);
+      value = token.substr(separator + 1);
+    } else if (i + 1 < arguments.size() && arguments[i + 1].rfind("--", 0) != 0) {
+      value = arguments[i + 1];
       ++i;
-    } else {
-      parsed.options[key] = "true";
+    }
+    if (!parsed.options.emplace(key, std::move(value)).second) {
+      return Status::error(ErrorCode::invalid_argument, "option '--" + key + "' is given twice");
     }
   }
   return parsed;
+}
+
+// The options each command reads. Any other one is a mistake on the command line:
+// ignored, a misspelt --exhaustive would pass as the weaker check, and
+// `replan --verify` as a verification that never ran.
+Status check_options(const std::string& command, const Arguments& arguments) {
+  static const std::map<std::string, std::vector<std::string>> kKnown = {
+      {"plan", {"input", "out", "verify", "label", "window-shift"}},
+      {"why-rejected", {"input"}},
+      {"explain", {"plan", "step"}},
+      {"deps", {"plan", "step"}},
+      {"compare", {"left", "right"}},
+      {"validate", {"plan", "input", "exhaustive"}},
+      {"replan", {"plan", "observed", "input", "out", "mode", "no-compensate"}},
+      {"rollback", {"plan", "observed", "input", "out", "mode", "no-compensate"}},
+      {"inspect", {"plan"}},
+      {"scan", {"directory"}},
+  };
+  const auto known = kKnown.find(command);
+  if (known == kKnown.end()) {
+    return Status::success();
+  }
+  for (const auto& option : arguments.options) {
+    if (option.first == "json" || option.first == "quiet") {
+      continue;  // `--json=true` is documented as no switch, not as an error
+    }
+    if (std::find(known->second.begin(), known->second.end(), option.first) ==
+        known->second.end()) {
+      return Status::error(ErrorCode::invalid_argument,
+                           "'" + command + "' has no option '--" + option.first + "'");
+    }
+  }
+  return Status::success();
+}
+
+// Arguments and file names arrive in the code page of the system. Text that goes
+// into a plan or a JSON document has to be UTF-8, no reader accepts it otherwise.
+Result<std::string> to_utf8(const std::string& text) {
+  if (is_valid_utf8(text)) {
+    return text;
+  }
+  try {
+    const std::u8string converted = std::filesystem::path(text).u8string();
+    std::string result(reinterpret_cast<const char*>(converted.data()), converted.size());
+    if (is_valid_utf8(result)) {
+      return result;
+    }
+  } catch (const std::exception&) {
+    // Not text of the code page either: refused below.
+  }
+  return Status::error(ErrorCode::invalid_argument, "text is not valid UTF-8");
+}
+
+JsonValue text_to_json(const std::string& text) {
+  return JsonValue::make_string(to_utf8(text).value_or(text));
+}
+
+bool same_file(const std::string& left, const std::string& right) {
+  try {
+    std::error_code ignored;
+    return std::filesystem::equivalent(left, right, ignored);
+  } catch (const std::exception&) {
+    return left == right;
+  }
+}
+
+// --out replaces its destination. Naming one of the documents the command reads
+// would destroy the request, or the persisted plan that is being continued.
+Status check_destination(const Arguments& arguments) {
+  if (!arguments.has("out")) {
+    return Status::success();
+  }
+  for (const char* key : {"input", "plan", "observed"}) {
+    if (arguments.has(key) && same_file(arguments.get("out"), arguments.get(key))) {
+      return Status::error(ErrorCode::invalid_argument,
+                           std::string("--out names the same file as --") + key);
+    }
+  }
+  return Status::success();
 }
 
 Result<PlanArtifact> load_artifact(const Arguments& arguments, const char* key = "plan") {
@@ -102,19 +191,28 @@ std::string require_step_argument(const Arguments& arguments, std::string* error
 }
 
 CommandResult finish(const CommandResult& result, const GlobalOptions& options) {
+  CommandResult reported = result;
   if (!result.output.empty()) {
     std::cout << result.output;
     if (result.output.back() != '\n') {
       std::cout << '\n';
     }
+    // A result nobody received is not a success. The C stream is asked as well: a
+    // library may keep std::cout good although the write behind it failed.
+    std::cout.flush();
+    if (!std::cout.good() || std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+      reported.code = ExitCode::io_error;
+      reported.error += reported.error.empty() ? "" : "\n";
+      reported.error += "failed to write the output";
+    }
   }
-  if (!result.error.empty() && !options.quiet) {
-    std::cerr << result.error;
-    if (result.error.back() != '\n') {
+  if (!reported.error.empty() && !options.quiet) {
+    std::cerr << reported.error;
+    if (reported.error.back() != '\n') {
       std::cerr << '\n';
     }
   }
-  return result;
+  return reported;
 }
 
 CommandResult command_plan(const Arguments& arguments, const GlobalOptions& options) {
@@ -124,22 +222,32 @@ CommandResult command_plan(const Arguments& arguments, const GlobalOptions& opti
   }
   PlanRequest plan_request = request.value();
   if (arguments.has("label")) {
-    plan_request.label = arguments.get("label");
+    auto label = to_utf8(arguments.get("label"));
+    if (!label.ok()) {
+      return CommandResult{ExitCode::usage, "", "--label: " + label.status().message()};
+    }
+    plan_request.label = label.value();
   }
-  if (arguments.has("window-shift")) {
+  if (arguments.enabled("window-shift")) {
     plan_request.limits.allow_window_shift = true;
   }
   const PlanResult result = generate_plan(plan_request);
 
   VerificationReport report;
-  const bool verify_requested = arguments.has("verify");
-  if (verify_requested) {
+  const bool verify_requested = arguments.enabled("verify");
+  if (verify_requested && result.ok()) {
     report = verify_plan(result.plan(), plan_request, true);
   }
 
   CommandResult outcome;
   if (result.ok()) {
     outcome.code = verify_requested && !report.ok ? ExitCode::refused : ExitCode::success;
+    // Written before it is announced: the output names only an artifact that exists.
+    Status written = Status::success();
+    if (arguments.has("out")) {
+      written = write_plan_artifact(arguments.get("out"), result.plan());
+    }
+    const bool announce = arguments.has("out") && written.ok();
     if (options.json) {
       // Machine-readable output is exactly one JSON document per invocation.
       JsonValue::object_type members;
@@ -147,24 +255,21 @@ CommandResult command_plan(const Arguments& arguments, const GlobalOptions& opti
       if (verify_requested) {
         members.emplace_back("verification", verification_to_json(report));
       }
-      if (arguments.has("out")) {
-        members.emplace_back("artifactPath", JsonValue::make_string(arguments.get("out")));
+      if (announce) {
+        members.emplace_back("artifactPath", text_to_json(arguments.get("out")));
       }
       outcome.output = write_json(JsonValue::make_object(std::move(members)), JsonStyle::pretty);
     } else {
       outcome.output = describe_plan(result.plan());
-      if (arguments.has("out")) {
+      if (announce) {
         outcome.output += "\nwrote artifact " + arguments.get("out");
       }
       if (verify_requested) {
         outcome.output += "\n" + describe_verification(report);
       }
     }
-    if (arguments.has("out")) {
-      const Status written = write_plan_artifact(arguments.get("out"), result.plan());
-      if (!written.ok()) {
-        return CommandResult{ExitCode::io_error, outcome.output, written.to_string()};
-      }
+    if (!written.ok()) {
+      return CommandResult{ExitCode::io_error, outcome.output, written.to_string()};
     }
     return outcome;
   }
@@ -252,7 +357,11 @@ CommandResult command_deps(const Arguments& arguments, const GlobalOptions& opti
   CommandResult outcome;
   outcome.code = ExitCode::success;
   if (arguments.has("step")) {
-    auto explanation = explain_step(plan, StepId::parse(arguments.get("step")).value_or(StepId{}));
+    const auto step_id = StepId::parse(arguments.get("step"));
+    if (!step_id.ok()) {
+      return CommandResult{ExitCode::invalid_document, "", step_id.status().to_string()};
+    }
+    auto explanation = explain_step(plan, step_id.value());
     if (!explanation.ok()) {
       return CommandResult{exit_code_for(explanation.status()), "", explanation.status().to_string()};
     }
@@ -338,7 +447,7 @@ CommandResult command_validate(const Arguments& arguments, const GlobalOptions& 
                                     request.value().planning_instant};
   const InvalidationDecision decision = evaluate_validity(artifact.value().plan, context);
   const VerificationReport report =
-      verify_plan(artifact.value().plan, request.value(), arguments.has("exhaustive"));
+      verify_plan(artifact.value().plan, request.value(), arguments.enabled("exhaustive"));
 
   JsonValue::object_type members;
   members.emplace_back("valid", JsonValue::make_bool(decision.valid));
@@ -360,6 +469,11 @@ CommandResult command_replan(const Arguments& arguments, const GlobalOptions& op
   if (!arguments.has("observed")) {
     return CommandResult{ExitCode::usage, "", "--observed PATH is required"};
   }
+  const std::string mode = arguments.get("mode", "replan");
+  if (mode != "replan" && mode != "rollback") {
+    return CommandResult{ExitCode::usage, "",
+                         "unknown mode '" + mode + "': --mode is replan or rollback"};
+  }
   auto document = read_json_file(arguments.get("observed"));
   if (!document.ok()) {
     return CommandResult{exit_code_for(document.status()), "", document.status().to_string()};
@@ -374,8 +488,8 @@ CommandResult command_replan(const Arguments& arguments, const GlobalOptions& op
   }
   ReplanningOptions replan_options;
   replan_options.limits = request.value().limits;
-  replan_options.compensate_partial_steps = !arguments.has("no-compensate");
-  const bool rollback = arguments.get("mode", "replan") == "rollback";
+  replan_options.compensate_partial_steps = !arguments.enabled("no-compensate");
+  const bool rollback = mode == "rollback";
   const PlanResult result =
       rollback ? build_rollback_plan(artifact.value().plan, observed.value(), request.value(),
                                      replan_options)
@@ -434,12 +548,12 @@ CommandResult command_scan(const Arguments& arguments, const GlobalOptions& opti
   std::string text;
   for (const ArtifactScanEntry& entry : scan.value().entries) {
     JsonValue::object_type item;
-    item.emplace_back("path", JsonValue::make_string(entry.path));
+    item.emplace_back("path", text_to_json(entry.path));
     item.emplace_back("readable", JsonValue::make_bool(entry.readable));
     item.emplace_back("planId", JsonValue::make_string(entry.plan_id.str()));
     item.emplace_back("generation", JsonValue::make_uint(entry.generation.value()));
     item.emplace_back("payloadDigest", JsonValue::make_string(entry.payload_digest.hex()));
-    item.emplace_back("error", JsonValue::make_string(entry.error));
+    item.emplace_back("error", text_to_json(entry.error));
     entries.push_back(JsonValue::make_object(std::move(item)));
     text += entry.path + (entry.readable ? "  OK  " + entry.payload_digest.short_hex()
                                          : "  UNREADABLE  " + entry.error) +
@@ -535,6 +649,13 @@ CommandResult run_command(const std::vector<std::string>& arguments, const Globa
                                ", input schema " + kRequestSchemaName;
     return outcome;
   }
+  Status usable = check_options(command, args);
+  if (usable.ok()) {
+    usable = check_destination(args);
+  }
+  if (!usable.ok()) {
+    return CommandResult{ExitCode::usage, "", usable.message()};
+  }
   if (command == "plan") return command_plan(args, options);
   if (command == "why-rejected") return command_why_rejected(args, options);
   if (command == "explain") return command_explain(args, options);
@@ -571,8 +692,14 @@ int main_entry(int argc, char** argv) {
     }
     arguments.push_back(token);
   }
-  const CommandResult result = finish(run_command(arguments, options), options);
-  return static_cast<int>(result.code);
+  CommandResult result;
+  try {
+    result = run_command(arguments, options);
+  } catch (const std::exception& error) {
+    // For example a path the system cannot express, or memory that ran out.
+    result = CommandResult{ExitCode::io_error, "", std::string("failed: ") + error.what()};
+  }
+  return static_cast<int>(finish(result, options).code);
 }
 
 }  // namespace cplan::cli

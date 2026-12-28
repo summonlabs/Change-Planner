@@ -229,7 +229,7 @@ CPLAN_TEST(model, compensation_metadata_is_derived_from_state) {
 CPLAN_TEST(model, operations_are_totally_ordered_deterministically) {
   Scenario scenario = make_ladder(TopologyOptions{});
   std::vector<cplan::Operation> operations;
-  for (const std::string& id : {"mid-2", "ep-a", "mid-1"}) {
+  for (const char* id : {"mid-2", "ep-a", "mid-1"}) {
     operations.push_back(device_operation(cplan::OperationKind::drain_resource, id));
   }
   std::vector<cplan::Operation> sorted = operations;

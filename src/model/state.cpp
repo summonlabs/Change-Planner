@@ -68,9 +68,52 @@ Status dangling(const char* kind, const std::string& identity, const std::string
                        std::string(kind) + " '" + identity + "' references missing " + missing);
 }
 
+Status empty_identity(const char* what) {
+  return Status::error(ErrorCode::invalid_argument, std::string(what) + " has an empty identity");
+}
+
 void sort_unique_domains(std::vector<FailureDomainId>& domains) {
   std::sort(domains.begin(), domains.end());
   domains.erase(std::unique(domains.begin(), domains.end()), domains.end());
+}
+
+template <class T, class Less>
+bool strictly_sorted(const std::vector<T>& values, Less less) {
+  for (std::size_t i = 1; i < values.size(); ++i) {
+    if (!less(values[i - 1], values[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether canonicalize() would leave the snapshot as it is.
+bool is_canonical(const CurrentStateSnapshot& state) {
+  const auto by_id = [](const auto& lhs, const auto& rhs) { return lhs.id < rhs.id; };
+  const auto by_value = [](const auto& lhs, const auto& rhs) { return lhs < rhs; };
+  if (!strictly_sorted(state.devices, by_id) || !strictly_sorted(state.links, by_id) ||
+      !strictly_sorted(state.routes, by_id) || !strictly_sorted(state.workloads, by_id) ||
+      !strictly_sorted(state.policies, by_id) || !strictly_sorted(state.configs, by_value)) {
+    return false;
+  }
+  for (const Device& device : state.devices) {
+    if (!strictly_sorted(device.exclusions, by_value) ||
+        !strictly_sorted(device.maintenance_windows, by_value)) {
+      return false;
+    }
+  }
+  for (const Link& link : state.links) {
+    if (!strictly_sorted(link.spec.transit_domains, by_value)) {
+      return false;
+    }
+  }
+  for (const Workload& workload : state.workloads) {
+    if (!strictly_sorted(workload.bindings, by_value) ||
+        !strictly_sorted(workload.requirements.forbidden_domains, by_value)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -533,6 +576,17 @@ Result<void> CurrentStateSnapshot::validate() const {
   }
 
   for (const Device& device : devices) {
+    if (device.id.empty()) {
+      return empty_identity("snapshot device");
+    }
+    if (device.spec.domain.empty()) {
+      return Status::error(ErrorCode::invalid_argument,
+                           "device '" + device.id.str() + "' has no failure domain");
+    }
+    if (device.spec.termination_capacity < device.spec.termination_reserved) {
+      return Status::error(ErrorCode::capacity_exceeded,
+                           "device '" + device.id.str() + "' reserved capacity exceeds capacity");
+    }
     if (device.spec.capabilities.mask() != 0 &&
         device.spec.termination_capacity.value() == 0) {
       // A device with capabilities but no termination capacity can still be a
@@ -543,6 +597,12 @@ Result<void> CurrentStateSnapshot::validate() const {
     }
     std::set<WindowId> window_ids;
     for (const ExclusionWindow& window : device.exclusions) {
+      if (window.id.empty()) {
+        return empty_identity("exclusion window");
+      }
+      if (window.reason_code.size() > kMaxTokenBytes) {
+        return Status::error(ErrorCode::size_limit, "exclusion window reason code too long");
+      }
       if (window.end <= window.begin) {
         return Status::error(ErrorCode::invalid_argument,
                              "exclusion window on device '" + device.id.str() +
@@ -554,6 +614,12 @@ Result<void> CurrentStateSnapshot::validate() const {
       }
     }
     for (const MaintenanceWindow& window : device.maintenance_windows) {
+      if (window.id.empty()) {
+        return empty_identity("maintenance window");
+      }
+      if (window.ticket_code.size() > kMaxTokenBytes) {
+        return Status::error(ErrorCode::size_limit, "maintenance window ticket code too long");
+      }
       if (window.end <= window.begin) {
         return Status::error(ErrorCode::invalid_argument,
                              "maintenance window on device '" + device.id.str() +
@@ -567,6 +633,9 @@ Result<void> CurrentStateSnapshot::validate() const {
   }
 
   for (const Link& link : links) {
+    if (link.id.empty()) {
+      return empty_identity("snapshot link");
+    }
     if (link.spec.endpoint_a == link.spec.endpoint_b) {
       return Status::error(ErrorCode::invalid_argument,
                            "link '" + link.id.str() + "' has identical endpoints");
@@ -584,6 +653,9 @@ Result<void> CurrentStateSnapshot::validate() const {
   }
 
   for (const Route& route : routes) {
+    if (route.id.empty()) {
+      return empty_identity("snapshot route");
+    }
     if (find_device(route.spec.source) == nullptr) {
       return dangling("route", route.id.str(), "device '" + route.spec.source.str() + "'");
     }
@@ -594,10 +666,28 @@ Result<void> CurrentStateSnapshot::validate() const {
       return Status::error(ErrorCode::invalid_argument,
                            "route '" + route.id.str() + "' has an empty path");
     }
+    // The path is walked link by link, as route_is_walkable() does.
+    const DeviceId* current = &route.spec.source;
     for (const LinkId& link_id : route.spec.path) {
-      if (find_link(link_id) == nullptr) {
+      const Link* link = find_link(link_id);
+      if (link == nullptr) {
         return dangling("route", route.id.str(), "link '" + link_id.str() + "'");
       }
+      if (current == nullptr) {
+        continue;
+      }
+      if (link->spec.endpoint_a == *current) {
+        current = &link->spec.endpoint_b;
+      } else if (link->spec.endpoint_b == *current) {
+        current = &link->spec.endpoint_a;
+      } else {
+        current = nullptr;
+      }
+    }
+    if (current == nullptr || !(*current == route.spec.sink)) {
+      return Status::error(ErrorCode::invalid_argument,
+                           "route '" + route.id.str() +
+                               "' path is not connected from source to sink");
     }
     if (!route.spec.policy.empty() && find_policy(route.spec.policy) == nullptr) {
       return dangling("route", route.id.str(), "policy '" + route.spec.policy.str() + "'");
@@ -605,6 +695,9 @@ Result<void> CurrentStateSnapshot::validate() const {
   }
 
   for (const Workload& workload : workloads) {
+    if (workload.id.empty()) {
+      return empty_identity("snapshot workload");
+    }
     if (workload.contract_code.size() > kMaxTokenBytes) {
       return Status::error(ErrorCode::size_limit, "workload contract code too long");
     }
@@ -622,11 +715,17 @@ Result<void> CurrentStateSnapshot::validate() const {
   }
 
   for (const PolicyObject& policy : policies) {
+    if (policy.id.empty()) {
+      return empty_identity("snapshot policy");
+    }
     if (policy.value_code.size() > kMaxTokenBytes) {
       return Status::error(ErrorCode::size_limit, "policy value code too long");
     }
     switch (policy.target.scope) {
       case PolicyScope::global:
+        if (policy.target.identity.size() > kMaxIdentityLength) {
+          return Status::error(ErrorCode::size_limit, "policy target identity too long");
+        }
         break;
       case PolicyScope::device: {
         const auto target = DeviceId::parse(policy.target.identity);
@@ -674,6 +773,9 @@ Result<void> CurrentStateSnapshot::validate() const {
   {
     std::set<std::pair<DeviceId, ConfigKey>> seen;
     for (const ConfigEntry& entry : configs) {
+      if (entry.key.empty()) {
+        return empty_identity("snapshot config key");
+      }
       if (find_device(entry.device) == nullptr) {
         return dangling("config", entry.key.str(), "device '" + entry.device.str() + "'");
       }
@@ -693,7 +795,14 @@ Result<void> CurrentStateSnapshot::validate() const {
 
 Digest CurrentStateSnapshot::digest() const {
   CanonicalEncoder encoder;
-  encode(encoder);
+  if (is_canonical(*this)) {
+    encode(encoder);
+  } else {
+    // The same content has one digest, in whatever order it was collected.
+    CurrentStateSnapshot canonical = *this;
+    canonical.canonicalize();
+    canonical.encode(encoder);
+  }
   return encoder.digest();
 }
 
@@ -880,7 +989,7 @@ std::vector<WorkloadId> StateIndex::workloads_on_link(const LinkId& id) const {
   std::vector<WorkloadId> result;
   for (const Workload& workload : state_->workloads) {
     for (const RouteBinding& binding : workload.bindings) {
-      const Route* route = this->route(binding.route);
+      const Route* route = binding.active ? this->route(binding.route) : nullptr;
       if (route == nullptr) {
         continue;
       }
@@ -899,7 +1008,7 @@ std::vector<WorkloadId> StateIndex::workloads_on_device(const DeviceId& id) cons
   std::vector<WorkloadId> result;
   for (const Workload& workload : state_->workloads) {
     for (const RouteBinding& binding : workload.bindings) {
-      const Route* route = this->route(binding.route);
+      const Route* route = binding.active ? this->route(binding.route) : nullptr;
       if (route == nullptr) {
         continue;
       }

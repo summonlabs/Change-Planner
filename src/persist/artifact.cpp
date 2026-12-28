@@ -4,18 +4,28 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #if defined(_MSC_VER)
 #include <process.h>
 #else
 #include <unistd.h>
 #endif
+#include <fcntl.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+#endif
 
 #include "change_planner/core/checked.hpp"
+#include "change_planner/core/utf8.hpp"
 #include "change_planner/version.hpp"
 
 namespace cplan {
@@ -80,12 +90,14 @@ std::uint64_t current_process_id() {
 #endif
 }
 
+// How often an operation is tried while another process holds the file.
+constexpr int kAttempts = 25;
+
 // Renaming over a destination that another process is momentarily reading or
 // replacing can fail with a transient sharing violation on Windows. Publication
 // retries a bounded number of times before reporting failure, so a concurrent
 // publisher is not a spurious IO error.
 std::error_code rename_with_retry(const std::string& from, const std::string& to) {
-  constexpr int kAttempts = 25;
   std::error_code error;
   for (int attempt = 0; attempt < kAttempts; ++attempt) {
     std::filesystem::rename(from, to, error);
@@ -95,6 +107,58 @@ std::error_code rename_with_retry(const std::string& from, const std::string& to
     std::this_thread::sleep_for(std::chrono::milliseconds(2 * (attempt + 1)));
   }
   return error;
+}
+
+// The content must be on the device before the rename makes it visible: after a
+// power failure the destination would otherwise name an artifact without content.
+bool flush_to_device(const std::string& path) {
+#if defined(_WIN32)
+  for (int attempt = 0; attempt < kAttempts; ++attempt) {
+    int descriptor = -1;
+    if (_sopen_s(&descriptor, path.c_str(), _O_RDWR | _O_BINARY, _SH_DENYNO,
+                 _S_IREAD | _S_IWRITE) == 0) {
+      const bool flushed = _commit(descriptor) == 0;
+      return _close(descriptor) == 0 && flushed;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2 * (attempt + 1)));
+  }
+  return false;
+#else
+  const int descriptor = ::open(path.c_str(), O_RDWR);
+  if (descriptor < 0) {
+    return false;
+  }
+  const bool flushed = ::fsync(descriptor) == 0;
+  return ::close(descriptor) == 0 && flushed;
+#endif
+}
+
+// The path as text. A name the system code page cannot express is given in UTF-8:
+// such a file has to be reported like every other one.
+std::string path_text(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  try {
+    return path.string();
+  } catch (const std::exception&) {
+    std::string text;
+    const std::wstring& native = path.native();
+    for (std::size_t i = 0; i < native.size(); ++i) {
+      std::uint32_t code_point = native[i];
+      if (code_point >= 0xD800u && code_point <= 0xDBFFu && i + 1 < native.size() &&
+          native[i + 1] >= 0xDC00 && native[i + 1] <= 0xDFFF) {
+        ++i;
+        code_point = 0x10000u + ((code_point - 0xD800u) << 10) +
+                     (static_cast<std::uint32_t>(native[i]) - 0xDC00u);
+      }
+      if (!append_utf8(text, code_point)) {
+        static_cast<void>(append_utf8(text, 0xFFFDu));  // half of a surrogate pair
+      }
+    }
+    return text;
+  }
+#else
+  return path.string();
+#endif
 }
 
 std::string partial_path_for(const std::string& path) {
@@ -230,6 +294,13 @@ Result<void> write_plan_artifact(const std::string& path, const Plan& plan) {
                          "refusing to persist an invalid plan: " + structure.message());
   }
   const std::vector<std::byte> bytes = serialize_plan_artifact(plan);
+  // Only what the reader accepts is published: a plan above one of its bounds, or
+  // with text that is not UTF-8, is refused while the destination is untouched.
+  const auto readable = parse_plan_artifact(bytes);
+  if (!readable.ok()) {
+    return Status::error(readable.status().code(), "refusing to persist a plan that cannot be read back: " +
+                                                       readable.status().message());
+  }
   const std::string partial = partial_path_for(path);
   {
     std::ofstream stream(partial, std::ios::binary | std::ios::trunc);
@@ -238,9 +309,8 @@ Result<void> write_plan_artifact(const std::string& path, const Plan& plan) {
     }
     stream.write(reinterpret_cast<const char*>(bytes.data()),
                  static_cast<std::streamsize>(bytes.size()));
-    stream.flush();
-    if (!stream.good()) {
-      stream.close();
+    stream.close();
+    if (!stream.good() || !flush_to_device(partial)) {
       std::error_code ignored;
       std::filesystem::remove(partial, ignored);
       return Status::error(ErrorCode::internal_invariant,
@@ -258,9 +328,12 @@ Result<void> write_plan_artifact(const std::string& path, const Plan& plan) {
   return Status::success();
 }
 
-Result<PlanArtifact> read_plan_artifact(const std::string& path, const ArtifactLimits& limits) {
+namespace {
+
+Result<PlanArtifact> read_artifact_file(const std::filesystem::path& file, const std::string& path,
+                                        const ArtifactLimits& limits) {
   std::error_code error;
-  const auto size = std::filesystem::file_size(path, error);
+  const auto size = std::filesystem::file_size(file, error);
   if (error) {
     return Status::error(ErrorCode::not_found, "cannot stat '" + path + "': " + error.message());
   }
@@ -268,7 +341,7 @@ Result<PlanArtifact> read_plan_artifact(const std::string& path, const ArtifactL
     return Status::error(ErrorCode::size_limit,
                          "artifact '" + path + "' exceeds the configured size limit");
   }
-  std::ifstream stream(path, std::ios::binary);
+  std::ifstream stream(file, std::ios::binary);
   if (!stream.is_open()) {
     return Status::error(ErrorCode::not_found, "cannot open '" + path + "' for reading");
   }
@@ -288,29 +361,43 @@ Result<PlanArtifact> read_plan_artifact(const std::string& path, const ArtifactL
   return artifact;
 }
 
+}  // namespace
+
+Result<PlanArtifact> read_plan_artifact(const std::string& path, const ArtifactLimits& limits) {
+  return read_artifact_file(path, path, limits);
+}
+
 Result<ArtifactScan> scan_plan_directory(const std::string& directory) {
   std::error_code error;
   if (!std::filesystem::is_directory(directory, error)) {
     return Status::error(ErrorCode::not_found, "'" + directory + "' is not a readable directory");
   }
-  std::vector<std::string> paths;
-  for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-    if (error) {
-      return Status::error(ErrorCode::not_found,
-                           "cannot enumerate '" + directory + "': " + error.message());
-    }
-    if (!entry.is_regular_file()) {
+  std::vector<std::pair<std::string, std::filesystem::path>> files;
+  std::filesystem::directory_iterator entry(directory, error);
+  for (const std::filesystem::directory_iterator end; !error && entry != end;
+       entry.increment(error)) {
+    // An entry whose kind cannot be determined is read, and so reported, below.
+    std::error_code unknown_kind;
+    const auto kind = entry->status(unknown_kind).type();
+    if (kind != std::filesystem::file_type::regular &&
+        kind != std::filesystem::file_type::none) {
       continue;
     }
-    paths.push_back(entry.path().string());
+    files.emplace_back(path_text(entry->path()), entry->path());
   }
-  std::sort(paths.begin(), paths.end());
+  if (error) {
+    // Reported even when some entries were seen: a directory that cannot be read
+    // to its end is not a clean one.
+    return Status::error(ErrorCode::not_found,
+                         "cannot enumerate '" + directory + "': " + error.message());
+  }
+  std::sort(files.begin(), files.end());
 
   ArtifactScan scan;
-  for (const std::string& path : paths) {
+  for (const auto& [path, file] : files) {
     ArtifactScanEntry result;
     result.path = path;
-    const std::string filename = std::filesystem::path(path).filename().string();
+    const std::string filename = path_text(file.filename());
     if (filename.find(".partial-") != std::string::npos) {
       // An orphaned partial publication: a crashed or killed writer. It is never
       // interpreted as a plan, and it is never hidden either.
@@ -320,7 +407,7 @@ Result<ArtifactScan> scan_plan_directory(const std::string& directory) {
       scan.entries.push_back(std::move(result));
       continue;
     }
-    auto artifact = read_plan_artifact(path);
+    auto artifact = read_artifact_file(file, path, ArtifactLimits{});
     if (artifact.ok()) {
       result.readable = true;
       result.plan_id = artifact.value().plan.id;

@@ -174,7 +174,7 @@ void encode_entity_ref_list(CanonicalEncoder& out, const std::vector<EntityRef>&
 
 std::vector<EntityRef> decode_entity_ref_list(CanonicalDecoder& in) {
   std::vector<EntityRef> values;
-  const std::uint32_t count = in.get_count(6);
+  const std::uint32_t count = in.get_count(5);  // kind and length of an empty identity
   if (!in.ok()) {
     return values;
   }
@@ -383,6 +383,43 @@ TopologySummary TopologySummary::decode(CanonicalDecoder& in) {
   return value;
 }
 
+namespace {
+
+bool is_policy_or_config(const EntityFingerprint& entry) {
+  return entry.reference.kind == EntityKind::policy || entry.reference.kind == EntityKind::config;
+}
+
+bool same_topology(const TopologySummary& lhs, const TopologySummary& rhs) {
+  if (lhs == rhs) {
+    return true;
+  }
+  const bool lhs_covers =
+      std::any_of(lhs.entities.begin(), lhs.entities.end(), is_policy_or_config);
+  const bool rhs_covers =
+      std::any_of(rhs.entities.begin(), rhs.entities.end(), is_policy_or_config);
+  if (lhs_covers == rhs_covers) {
+    return false;
+  }
+  TopologySummary reduced = lhs_covers ? lhs : rhs;
+  reduced.entities.erase(
+      std::remove_if(reduced.entities.begin(), reduced.entities.end(), is_policy_or_config),
+      reduced.entities.end());
+  return reduced == (lhs_covers ? rhs : lhs);
+}
+
+}  // namespace
+
+bool operator==(const ValidityBinding& lhs, const ValidityBinding& rhs) {
+  return lhs.topology_generation == rhs.topology_generation && lhs.authority == rhs.authority &&
+         lhs.authority_generation == rhs.authority_generation &&
+         lhs.boot_incarnation == rhs.boot_incarnation && lhs.epoch == rhs.epoch &&
+         lhs.capability_version == rhs.capability_version &&
+         lhs.target_revision == rhs.target_revision &&
+         lhs.topology_digest == rhs.topology_digest && lhs.target_digest == rhs.target_digest &&
+         lhs.constraint_digest == rhs.constraint_digest &&
+         lhs.evidence_digest == rhs.evidence_digest && same_topology(lhs.topology, rhs.topology);
+}
+
 void ValidityBinding::encode(CanonicalEncoder& out) const {
   out.put_tag("validity-binding");
   encode_value(out, topology_generation);
@@ -564,6 +601,9 @@ Result<void> Plan::verify_structure() const {
                          "plan");
   }
   if (steps.empty()) {
+    if (!edges.empty()) {
+      return Status::error(ErrorCode::not_found, "dependency edge references an unknown step");
+    }
     // An already-converged plan carries no work; it still binds its inputs.
     return Status::success();
   }

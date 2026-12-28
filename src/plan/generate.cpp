@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -131,11 +132,46 @@ const char* strategy_code(Strategy strategy) {
   return "unknown";
 }
 
+// Where a step may stand in an ordering without losing a solution.
+enum class Placement : std::uint8_t {
+  anywhere = 0,
+  // Never makes a state less safe: as soon as it can run, it can run first.
+  front,
+  // Never makes a state safer: it can always wait for every other step.
+  back,
+};
+
 struct Node {
   Operation operation;
   StepId id;
   std::vector<std::size_t> predecessors;
   std::size_t successors{0};
+  Placement placement{Placement::anywhere};
+};
+
+// Sets of applied steps from which no ordering reaches the target. The state
+// depends on the set of applied steps and not on their order, so a set that was
+// searched once never has to be searched again, by no strategy.
+class DeadEnds {
+ public:
+  explicit DeadEnds(std::size_t steps) : words_((steps + 63) / 64) {}
+
+  [[nodiscard]] std::size_t words() const { return words_; }
+  [[nodiscard]] bool contains(const std::vector<std::uint64_t>& applied) const {
+    return sets_.count(applied) != 0;
+  }
+  void insert(const std::vector<std::uint64_t>& applied) {
+    // Forgetting a set costs time, never correctness.
+    if (sets_.size() < kMaximumWords / (words_ + 8)) {
+      sets_.insert(applied);
+    }
+  }
+
+ private:
+  static constexpr std::size_t kMaximumWords = std::size_t{1} << 23;
+
+  std::size_t words_;
+  std::set<std::vector<std::uint64_t>> sets_;
 };
 
 struct FailureInfo {
@@ -173,13 +209,15 @@ struct SearchContext {
   StopToken stop;
   std::vector<Node> nodes;
   Strategy strategy{Strategy::safety_first};
+  // Null: follow the strategy without looking back. Otherwise the search is
+  // exact and records every dead end here.
+  DeadEnds* dead_ends{nullptr};
   std::vector<char> applied;
   std::size_t applied_count{0};
   CurrentStateSnapshot state;
   std::vector<std::size_t> order;
   FailureInfo failure;
   bool cancelled{false};
-  bool budget_exhausted{false};
   bool limit_exceeded{false};
 };
 
@@ -249,63 +287,97 @@ void sort_ready(const SearchContext& context, std::vector<std::size_t>& ready) {
   }
 }
 
-bool independent(const SearchContext& context, std::size_t lhs, std::size_t rhs) {
-  for (const std::size_t predecessor : context.nodes[rhs].predecessors) {
-    if (predecessor == lhs) {
-      return false;
+std::vector<std::uint64_t> applied_set(const SearchContext& context) {
+  std::vector<std::uint64_t> bits(context.dead_ends->words(), 0);
+  for (std::size_t index = 0; index < context.applied.size(); ++index) {
+    if (context.applied[index] != 0) {
+      bits[index / 64] |= std::uint64_t{1} << (index % 64);
     }
   }
-  for (const std::size_t predecessor : context.nodes[lhs].predecessors) {
-    if (predecessor == rhs) {
-      return false;
-    }
-  }
-  return true;
+  return bits;
 }
 
-// Bounded, deterministic depth-first search over step orderings. Symmetry
-// reduction skips ready steps that are provably independent of an already-tried
-// candidate: if a solution starts with one of them, swapping the two yields
-// another solution because they commute and neither reads what the other writes.
+// Steps that lose nothing by running first are tried first; steps that lose
+// nothing by waiting are offered only when nothing else is left.
+void apply_placement(const SearchContext& context, std::vector<std::size_t>& ready) {
+  bool only_back_left = true;
+  for (std::size_t index = 0; index < context.nodes.size(); ++index) {
+    if (context.applied[index] == 0 && context.nodes[index].placement != Placement::back) {
+      only_back_left = false;
+      break;
+    }
+  }
+  if (!only_back_left) {
+    ready.erase(std::remove_if(ready.begin(), ready.end(),
+                               [&context](std::size_t index) {
+                                 return context.nodes[index].placement == Placement::back;
+                               }),
+                ready.end());
+  }
+  std::stable_partition(ready.begin(), ready.end(), [&context](std::size_t index) {
+    return context.nodes[index].placement == Placement::front;
+  });
+}
+
+// Bounded, deterministic search over step orderings. Without a dead-end table it
+// follows the strategy and gives up at the first state that no step can leave
+// safely, which proves nothing about other orderings. With the table it is an
+// exact depth-first search: safety is not a property of single steps, so two
+// steps are never assumed to be exchangeable merely because no dependency edge
+// joins them.
 bool search_order(SearchContext& context) {
   struct Frame {
     std::vector<std::size_t> ready;
-    std::vector<char> skipped;
     std::size_t next{0};
     bool committed{false};
-    std::size_t chosen{std::numeric_limits<std::size_t>::max()};
+    std::size_t chosen{0};
+    CurrentStateSnapshot entry;  // kept for backtracking only
   };
-
+  const bool exact = context.dead_ends != nullptr;
   std::vector<Frame> stack;
-  std::vector<CurrentStateSnapshot> state_stack;
-
-  auto push_frame = [&context, &stack, &state_stack]() {
+  auto push_frame = [&context, &stack, exact]() {
     Frame frame;
     frame.ready = ready_candidates(context);
     sort_ready(context, frame.ready);
-    frame.skipped.assign(frame.ready.size(), 0);
+    if (exact) {
+      apply_placement(context, frame.ready);
+      frame.entry = context.state;
+    }
     stack.push_back(std::move(frame));
-    state_stack.push_back(context.state);
   };
-
+  if (exact && context.dead_ends->contains(applied_set(context))) {
+    return false;
+  }
   push_frame();
 
   while (!stack.empty()) {
-    if (stop_requested(context)) {
-      context.cancelled = true;
-      return false;
-    }
     if (context.applied_count == context.nodes.size()) {
       return true;
     }
     Frame& frame = stack.back();
+    if (frame.committed) {
+      // Everything below the last choice was searched: take the choice back.
+      context.applied[frame.chosen] = 0;
+      --context.applied_count;
+      context.order.pop_back();
+      context.state = frame.entry;
+      frame.committed = false;
+    }
     bool advanced = false;
     while (frame.next < frame.ready.size()) {
+      if (stop_requested(context)) {
+        context.cancelled = true;
+        return false;
+      }
       const std::size_t candidate = frame.ready[frame.next];
-      const std::size_t slot = frame.next;
       ++frame.next;
-      if (frame.skipped[slot] != 0 || context.applied[candidate] != 0) {
-        continue;
+      if (exact) {
+        context.applied[candidate] = 1;
+        const bool dead = context.dead_ends->contains(applied_set(context));
+        context.applied[candidate] = 0;
+        if (dead) {
+          continue;
+        }
       }
       ++context.diagnostics->states_visited;
       if (context.diagnostics->states_visited > context.request->limits.max_states_visited) {
@@ -353,18 +425,15 @@ bool search_order(SearchContext& context) {
                                "invariant-violation", hard_violations, {});
         continue;
       }
-
       context.state = applied.value().state;
       context.applied[candidate] = 1;
       ++context.applied_count;
       context.order.push_back(candidate);
       frame.committed = true;
       frame.chosen = candidate;
-
-      for (std::size_t j = frame.next; j < frame.ready.size(); ++j) {
-        if (independent(context, candidate, frame.ready[j])) {
-          frame.skipped[j] = 1;
-        }
+      if (context.nodes[candidate].placement != Placement::anywhere) {
+        // Every solution from here can be rearranged to start with this step.
+        frame.next = frame.ready.size();
       }
       push_frame();
       advanced = true;
@@ -373,21 +442,11 @@ bool search_order(SearchContext& context) {
     if (advanced) {
       continue;
     }
-    // Backtrack.
-    context.state = state_stack.back();
-    state_stack.pop_back();
-    Frame& closing = stack.back();
-    if (closing.committed) {
-      context.applied[closing.chosen] = 0;
-      --context.applied_count;
-      context.order.pop_back();
-      closing.committed = false;
-      closing.chosen = std::numeric_limits<std::size_t>::max();
-    }
-    stack.pop_back();
-    if (context.limit_exceeded) {
+    if (!exact) {
       return false;
     }
+    context.dead_ends->insert(applied_set(context));
+    stack.pop_back();
   }
   return false;
 }
@@ -401,6 +460,7 @@ struct StageCheck {
   std::uint64_t permutations{0};
   std::uint64_t applications{0};
   bool limit_exceeded{false};
+  bool cancelled{false};
 };
 
 // Exhaustively verifies that a set of steps, applied in any interleaving from
@@ -408,15 +468,17 @@ struct StageCheck {
 // postcondition, and always converges to the same state.
 StageCheck verify_stage(const PlanRequest& request, const EvaluationContext& evaluation,
                         const CurrentStateSnapshot& entry_state,
-                        const std::vector<const Node*>& steps, PlanDiagnostics& diagnostics) {
+                        std::vector<const Node*> steps, PlanDiagnostics& diagnostics,
+                        const StopToken& stop) {
   StageCheck check;
+  // The enumeration ends after the last permutation in lexicographic order, so it
+  // reaches every one of them only when it starts from the first.
+  std::sort(steps.begin(), steps.end(),
+            [](const Node* lhs, const Node* rhs) { return lhs->id < rhs->id; });
   std::vector<std::size_t> order(steps.size());
   for (std::size_t i = 0; i < steps.size(); ++i) {
     order[i] = i;
   }
-  std::sort(order.begin(), order.end(), [&steps](std::size_t lhs, std::size_t rhs) {
-    return steps[lhs]->id < steps[rhs]->id;
-  });
 
   const auto limit_status = checked_factorial(static_cast<std::uint32_t>(steps.size()));
   if (!limit_status.ok()) {
@@ -430,6 +492,11 @@ StageCheck verify_stage(const PlanRequest& request, const EvaluationContext& eva
   auto permutation = order;
   std::size_t permutation_index = 0;
   while (true) {
+    if (stop.stop_requested()) {
+      check.cancelled = true;
+      check.message = "planning cancelled";
+      return check;
+    }
     ++permutation_index;
     ++check.permutations;
     ++diagnostics.permutation_checks;
@@ -529,7 +596,8 @@ struct SchedulerResult {
 
 SchedulerResult schedule(const PlanRequest& request, const EvaluationContext& evaluation,
                          const std::vector<Node>& nodes, const std::vector<DependencyEdge>& edges,
-                         Strategy strategy, PlanDiagnostics& diagnostics, const StopToken& stop) {
+                         Strategy strategy, PlanDiagnostics& diagnostics, const StopToken& stop,
+                         DeadEnds* dead_ends) {
   SchedulerResult result;
 
   // Steps joined by a dependency edge must never share a stage: the edge is the
@@ -555,10 +623,13 @@ SchedulerResult schedule(const PlanRequest& request, const EvaluationContext& ev
   context.stop = stop;
   context.nodes = nodes;
   context.strategy = strategy;
+  context.dead_ends = dead_ends;
   context.applied.assign(nodes.size(), 0);
   context.state = request.state;
 
-  ++diagnostics.scheduling_attempts;
+  if (dead_ends == nullptr) {
+    ++diagnostics.scheduling_attempts;
+  }
   if (!search_order(context)) {
     result.cancelled = context.cancelled;
     result.limit_exceeded = context.limit_exceeded;
@@ -638,11 +709,20 @@ SchedulerResult schedule(const PlanRequest& request, const EvaluationContext& ev
     return Status::success();
   };
 
+  // A proof that ended at a budget or at a stop request says nothing about the
+  // stage: the result must say which of the two it was.
+  auto reject = [&result](const StageCheck& check, const char* prefix) {
+    result.limit_exceeded = check.limit_exceeded;
+    result.cancelled = check.cancelled;
+    result.message = check.limit_exceeded || check.cancelled ? check.message
+                                                             : prefix + check.message;
+  };
+
   for (const std::size_t index : linear_order) {
     if (batch.size() >= request.limits.max_stage_width) {
-      const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics);
+      const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics, stop);
       if (!batch_check.ok) {
-        result.message = "batch verification failed: " + batch_check.message;
+        reject(batch_check, "batch verification failed: ");
         return result;
       }
       const CurrentStateSnapshot entry = state;
@@ -657,9 +737,9 @@ SchedulerResult schedule(const PlanRequest& request, const EvaluationContext& ev
       batch.clear();
     }
     if (!batch.empty() && batch_conflicts(batch, nodes[index].id)) {
-      const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics);
+      const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics, stop);
       if (!batch_check.ok) {
-        result.message = "batch verification failed: " + batch_check.message;
+        reject(batch_check, "batch verification failed: ");
         return result;
       }
       const CurrentStateSnapshot entry = state;
@@ -675,10 +755,9 @@ SchedulerResult schedule(const PlanRequest& request, const EvaluationContext& ev
     }
     std::vector<const Node*> trial = batch;
     trial.push_back(&nodes[index]);
-    const StageCheck check = verify_stage(request, evaluation, state, trial, diagnostics);
-    if (check.limit_exceeded) {
-      result.limit_exceeded = true;
-      result.message = check.message;
+    const StageCheck check = verify_stage(request, evaluation, state, trial, diagnostics, stop);
+    if (check.limit_exceeded || check.cancelled) {
+      reject(check, "");
       return result;
     }
     if (check.ok) {
@@ -689,9 +768,9 @@ SchedulerResult schedule(const PlanRequest& request, const EvaluationContext& ev
       result.message = "a step that was safe alone failed stage verification: " + check.message;
       return result;
     }
-    const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics);
+    const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics, stop);
     if (!batch_check.ok) {
-      result.message = "batch verification failed: " + batch_check.message;
+      reject(batch_check, "batch verification failed: ");
       return result;
     }
     {
@@ -707,17 +786,17 @@ SchedulerResult schedule(const PlanRequest& request, const EvaluationContext& ev
     stage_index = StageIndex(stage_index.value() + 1);
     batch.clear();
     batch.push_back(&nodes[index]);
-    const StageCheck single = verify_stage(request, evaluation, state, batch, diagnostics);
+    const StageCheck single = verify_stage(request, evaluation, state, batch, diagnostics, stop);
     if (!single.ok) {
-      result.message = "single-step stage failed verification: " + single.message;
+      reject(single, "single-step stage failed verification: ");
       return result;
     }
   }
   if (!batch.empty()) {
     const CurrentStateSnapshot entry = state;
-    const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics);
+    const StageCheck batch_check = verify_stage(request, evaluation, state, batch, diagnostics, stop);
     if (!batch_check.ok) {
-      result.message = "final batch verification failed: " + batch_check.message;
+      reject(batch_check, "final batch verification failed: ");
       return result;
     }
     {
@@ -940,7 +1019,185 @@ struct Attempt {
   bool limit_exceeded{false};
 };
 
-Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, const StopToken& stop,
+const DesiredRoute* created_route(const PlanRequest& request, const RouteId& id) {
+  if (request.state.find_route(id) != nullptr) {
+    return nullptr;
+  }
+  for (const DesiredRoute& desired : request.target.routes) {
+    if (desired.id == id && desired.action == DesiredAction::ensure) {
+      return &desired;
+    }
+  }
+  return nullptr;
+}
+
+// Devices whose runtime must carry the operation out. Operation resolves them
+// against the current state; routes and links that this plan creates are resolved
+// against the target intent, and the scope of a policy that is unbound against
+// the policy that is bound now.
+std::vector<DeviceId> executing_devices(const PlanRequest& request, const Operation& operation) {
+  Operation resolved = operation;
+  if (operation.kind == OperationKind::policy_unbind) {
+    if (const PolicyObject* bound = request.state.find_policy(operation.policy)) {
+      resolved.policy_target = bound->target;
+    }
+  }
+  std::vector<DeviceId> devices = resolved.capability_subjects(request.state);
+  auto add_route = [&request, &devices](const RouteId& id) {
+    if (const DesiredRoute* route = created_route(request, id)) {
+      devices.push_back(route->spec.source);
+      devices.push_back(route->spec.sink);
+    }
+  };
+  for (const RouteBinding& binding : operation.bindings) {
+    add_route(binding.route);
+  }
+  if (operation.kind == OperationKind::policy_bind) {
+    if (operation.policy_target.scope == PolicyScope::route) {
+      if (const auto id = RouteId::parse(operation.policy_target.identity); id.ok()) {
+        add_route(id.value());
+      }
+    }
+    if (operation.policy_target.scope == PolicyScope::link) {
+      for (const DesiredLink& desired : request.target.links) {
+        if (desired.action == DesiredAction::ensure &&
+            desired.id.str() == operation.policy_target.identity &&
+            request.state.find_link(desired.id) == nullptr) {
+          devices.push_back(desired.spec.endpoint_a);
+          devices.push_back(desired.spec.endpoint_b);
+        }
+      }
+    }
+  }
+  std::sort(devices.begin(), devices.end());
+  devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+  return devices;
+}
+
+Placement capacity_placement(CapacityUnits old_capacity, CapacityUnits old_reserved,
+                             CapacityUnits new_capacity, CapacityUnits new_reserved,
+                             bool can_wait) {
+  if (new_capacity >= old_capacity && new_reserved <= old_reserved) {
+    return Placement::front;
+  }
+  if (can_wait && new_capacity <= old_capacity && new_reserved >= old_reserved) {
+    return Placement::back;
+  }
+  return Placement::anywhere;
+}
+
+// Only what follows from the definitions of the invariants: configuration and
+// policies are read by none of them, a new device, link or unbound route carries
+// nothing yet, and capacity is only ever an upper bound.
+Placement placement_of(const CurrentStateSnapshot& state, const Operation& operation,
+                       const std::vector<Operation>& operations) {
+  // A step on a device whose windows move, or that leaves the fabric, may be
+  // possible early and impossible late.
+  auto can_wait = [&operations](const DeviceId& device) {
+    for (const Operation& other : operations) {
+      if (other.device == device && (other.kind == OperationKind::device_set_windows ||
+                                     other.kind == OperationKind::device_remove)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  switch (operation.kind) {
+    case OperationKind::config_set:
+    case OperationKind::config_clear:
+    case OperationKind::policy_bind:
+    case OperationKind::policy_unbind:
+    case OperationKind::link_add:
+    case OperationKind::route_add:
+    case OperationKind::route_remove:
+      return Placement::front;
+    case OperationKind::device_add:
+      return operation.device_spec.state == EntityState::present ? Placement::front
+                                                                 : Placement::anywhere;
+    case OperationKind::device_set_capacity: {
+      const Device* device = state.find_device(operation.device);
+      if (device == nullptr) {
+        return Placement::anywhere;
+      }
+      return capacity_placement(device->spec.termination_capacity,
+                                device->spec.termination_reserved, operation.capacity,
+                                operation.device_spec.termination_reserved,
+                                can_wait(operation.device));
+    }
+    case OperationKind::link_set_capacity: {
+      const Link* link = state.find_link(operation.link);
+      if (link == nullptr) {
+        return Placement::anywhere;
+      }
+      return capacity_placement(link->spec.capacity, link->spec.reserved, operation.capacity,
+                                operation.link_spec.reserved,
+                                can_wait(link->spec.endpoint_a) && can_wait(link->spec.endpoint_b));
+    }
+    default:
+      return Placement::anywhere;
+  }
+}
+
+// Proofs that need no search: a step whose window is closed for the whole plan,
+// or a final state that breaks an obligation whatever the order was. False means
+// "not proven", nothing more.
+bool no_ordering_can_exist(const PlanRequest& request, const EvaluationContext& evaluation,
+                           const std::vector<Node>& nodes) {
+  std::set<DeviceId> moved_windows;
+  for (const Node& node : nodes) {
+    if (node.operation.kind == OperationKind::device_set_windows) {
+      moved_windows.insert(node.operation.device);
+    }
+  }
+  for (const Node& node : nodes) {
+    for (const Condition& condition :
+         derive_preconditions(request.state, node.operation, evaluation)) {
+      if (condition.kind != ConditionKind::maintenance_window_open &&
+          condition.kind != ConditionKind::exclusion_inactive) {
+        continue;
+      }
+      const auto device = DeviceId::parse(condition.subject.identity);
+      if (!device.ok() || moved_windows.count(device.value()) != 0 ||
+          request.state.find_device(device.value()) == nullptr) {
+        continue;
+      }
+      const auto satisfied = evaluate_condition(request.state, condition, evaluation);
+      if (satisfied.ok() && !satisfied.value()) {
+        return true;
+      }
+    }
+  }
+  EvaluationContext ungated = evaluation;
+  ungated.constraints = nullptr;
+  CurrentStateSnapshot state = request.state;
+  std::vector<char> applied(nodes.size(), 0);
+  for (std::size_t count = 0; count < nodes.size(); ++count) {
+    std::size_t next = nodes.size();
+    for (std::size_t index = 0; index < nodes.size() && next == nodes.size(); ++index) {
+      const std::vector<std::size_t>& before = nodes[index].predecessors;
+      if (applied[index] == 0 &&
+          std::all_of(before.begin(), before.end(),
+                      [&applied](std::size_t predecessor) { return applied[predecessor] != 0; })) {
+        next = index;
+      }
+    }
+    if (next == nodes.size()) {
+      return false;
+    }
+    auto result = apply_operation(state, nodes[next].operation, ungated);
+    if (!result.ok()) {
+      return false;
+    }
+    state = std::move(result.value().state);
+    applied[next] = 1;
+  }
+  return !state_is_safe(state, evaluation);
+}
+
+// `request` is planned from and canonical; `bound` is the request the plan is
+// bound to and verified against.
+Attempt run_attempt(const PlanRequest& request, const PlanRequest& bound,
+                    PlanDiagnostics& diagnostics, const StopToken& stop,
                     std::uint32_t candidate_count) {
   Attempt attempt;
   const EvaluationContext evaluation{request.planning_instant, &request.constraints,
@@ -974,7 +1231,7 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
     if (capability == ChangeCapability::none) {
       continue;
     }
-    for (const DeviceId& subject : operation.capability_subjects(request.state)) {
+    for (const DeviceId& subject : executing_devices(request, operation)) {
       const Device* device = request.state.find_device(subject);
       if (device == nullptr) {
         // The device is created by this plan: its declared target capabilities
@@ -1039,9 +1296,9 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
     attempt.plan.id = request.plan_id;
     attempt.plan.generation = request.generation;
     attempt.plan.lineage = request.lineage;
-    attempt.plan.binding = request.binding();
+    attempt.plan.binding = bound.binding();
     attempt.plan.planning_instant = request.planning_instant;
-    attempt.plan.request_digest = request.request_digest();
+    attempt.plan.request_digest = bound.request_digest();
     attempt.plan.objective = ObjectiveVector{};
     attempt.plan.verified_invariants = verified_invariants_for(request.constraints);
     attempt.plan.justification.governing_policy = request.constraints.governing_policy;
@@ -1100,40 +1357,23 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
   Plan best_plan;
   ObjectiveVector best_vector;
   FailureInfo best_failure;
-  std::string best_failure_message;
   bool saw_limit_exceeded = false;
+  bool saw_verification_failure = false;
+  std::string limit_summary = "scheduling-budget-exhausted";
   std::string limit_message;
   std::vector<RejectedAlternative> rejected;
+  std::string not_reached;
+  const std::string no_ordering = ": no safe ordering exists";
 
-  for (std::uint32_t candidate = 0; candidate < candidate_count && candidate < 4; ++candidate) {
-    if (stop.stop_requested()) {
-      attempt.cancelled = true;
-      attempt.code = RefusalCode::cancelled;
-      attempt.summary = "cancelled";
-      attempt.message = "planning was cancelled before a plan was published";
-      return attempt;
-    }
-    if (diagnostics.scheduling_attempts >= request.limits.max_scheduling_attempts) {
-      attempt.code = RefusalCode::search_limit_exceeded;
-      attempt.summary = "scheduling-attempt-budget-exhausted";
-      attempt.message =
-          "the scheduling attempt budget (" +
-          std::to_string(request.limits.max_scheduling_attempts) +
-          ") was exhausted before a candidate ordering could be completed";
-      attempt.limit_exceeded = true;
-      attempt.rejected = std::move(rejected);
-      return attempt;
-    }
+  // Schedules, verifies and compares one candidate. False when the run was
+  // cancelled.
+  auto run_candidate = [&](Strategy strategy, const std::vector<Node>& candidate_nodes,
+                           DeadEnds* dead_ends) {
     ++diagnostics.candidates_evaluated;
-    const Strategy strategy = kStrategies[candidate];
-    SchedulerResult scheduled =
-        schedule(request, evaluation, nodes, edges, strategy, diagnostics, stop);
+    SchedulerResult scheduled = schedule(request, evaluation, candidate_nodes, edges, strategy,
+                                         diagnostics, stop, dead_ends);
     if (scheduled.cancelled) {
-      attempt.cancelled = true;
-      attempt.code = RefusalCode::cancelled;
-      attempt.summary = "cancelled";
-      attempt.message = "planning was cancelled before a plan was published";
-      return attempt;
+      return false;
     }
     if (scheduled.limit_exceeded) {
       saw_limit_exceeded = true;
@@ -1142,32 +1382,59 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
                                              std::string(strategy_code(strategy)) + ": " +
                                                  scheduled.message,
                                              InvariantId::connectivity, {EntityRef::global()}});
-      continue;
+      return true;
     }
     if (!scheduled.ok) {
       if (scheduled.failure.has_failure && !best_failure.has_failure) {
         best_failure = scheduled.failure;
-        best_failure_message = scheduled.message;
       }
-      rejected.push_back(RejectedAlternative{
-          "candidate-unsafe", std::string(strategy_code(strategy)) + ": " + scheduled.message,
-          InvariantId::connectivity, {EntityRef::global()}});
-      continue;
+      if (dead_ends == nullptr) {
+        rejected.push_back(RejectedAlternative{
+            "candidate-unsafe", std::string(strategy_code(strategy)) + ": " + scheduled.message,
+            InvariantId::connectivity, {EntityRef::global()}});
+      }
+      return true;
+    }
+    // Every difference between the reached state and the target must be gone; a
+    // step that changes less than the target asks for is not a plan.
+    const auto leftover = derive_operations(scheduled.final_state, request.target, evaluation);
+    if (!leftover.ok() || !leftover.value().operations.empty()) {
+      not_reached = leftover.ok() ? "the operation set does not reach the target: '" +
+                                        leftover.value().operations.front().to_string() +
+                                        "' is still required after every step was applied"
+                                  : leftover.status().to_string();
+      return true;
+    }
+    std::vector<DependencyEdge> candidate_edges = edges;
+    if (dead_ends != nullptr) {
+      // The exact search obeys structural prerequisites only. A conflict edge
+      // records that two steps must not share a stage; its direction is the
+      // order in which they were proven safe.
+      std::map<std::string, std::size_t> position;
+      for (std::size_t i = 0; i < scheduled.linear_order.size(); ++i) {
+        position[candidate_nodes[scheduled.linear_order[i]].id.str()] = i;
+      }
+      for (DependencyEdge& edge : candidate_edges) {
+        if (position[edge.to.str()] < position[edge.from.str()]) {
+          std::swap(edge.from, edge.to);
+        }
+      }
+      std::sort(candidate_edges.begin(), candidate_edges.end());
     }
 
     Plan candidate_plan;
     candidate_plan.id = request.plan_id;
     candidate_plan.generation = request.generation;
     candidate_plan.lineage = request.lineage;
-    candidate_plan.binding = request.binding();
+    candidate_plan.binding = bound.binding();
     candidate_plan.planning_instant = request.planning_instant;
-    candidate_plan.request_digest = request.request_digest();
+    candidate_plan.request_digest = bound.request_digest();
     candidate_plan.stages = scheduled.stages;
     candidate_plan.steps = scheduled.steps;
-    candidate_plan.edges = edges;
+    candidate_plan.edges = candidate_edges;
     candidate_plan.verified_invariants = invariants;
     candidate_plan.objective =
-        evaluate_objective_vector(candidate_plan.stages, candidate_plan.steps, edges);
+        evaluate_objective_vector(candidate_plan.stages, candidate_plan.steps, candidate_edges);
     candidate_plan.justification.governing_policy = request.constraints.governing_policy;
     candidate_plan.justification.governing_policy_digest =
         request.constraints.governing_policy_digest;
@@ -1185,14 +1452,15 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
       step.justification.evidence.push_back(EntityRef::global());
     }
 
-    const VerificationReport report = verify_plan(candidate_plan, request, true);
+    const VerificationReport report = verify_plan(candidate_plan, bound, true);
     if (!report.ok) {
+      saw_verification_failure = true;
       rejected.push_back(RejectedAlternative{"candidate-verification-failed",
                                              std::string(strategy_code(strategy)) + ": " +
                                                  report.explain(),
                                              InvariantId::connectivity,
                                              {EntityRef::global()}});
-      continue;
+      return true;
     }
     candidate_plan.verification_digest = report.trace_digest;
     candidate_plan.verified_permutations = report.permutations_verified;
@@ -1201,7 +1469,7 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
       best_plan = std::move(candidate_plan);
       best_vector = best_plan.objective;
       have_best = true;
-      continue;
+      return true;
     }
     const Objective& objective = request.objective;
     if (objective_prefers(objective, candidate_plan.objective, best_vector)) {
@@ -1219,18 +1487,97 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
               explain_objective_loss(objective, candidate_plan.objective, best_vector),
           InvariantId::connectivity, {EntityRef::global()}});
     }
+    return true;
+  };
+  auto cancelled_attempt = [&attempt]() {
+    attempt.cancelled = true;
+    attempt.code = RefusalCode::cancelled;
+    attempt.summary = "cancelled";
+    attempt.message = "planning was cancelled before a plan was published";
+    return attempt;
+  };
+
+  for (std::uint32_t candidate = 0; candidate < candidate_count && candidate < 4; ++candidate) {
+    if (stop.stop_requested()) {
+      return cancelled_attempt();
+    }
+    if (diagnostics.scheduling_attempts >= request.limits.max_scheduling_attempts) {
+      // A finished candidate is a verified plan: the budget only ends the search
+      // for a better one.
+      saw_limit_exceeded = true;
+      limit_summary = "scheduling-attempt-budget-exhausted";
+      limit_message = "the scheduling attempt budget (" +
+                      std::to_string(request.limits.max_scheduling_attempts) +
+                      ") was exhausted before a candidate ordering could be completed";
+      if (have_best) {
+        rejected.push_back(RejectedAlternative{
+            "candidate-limit",
+            std::string(strategy_code(kStrategies[candidate])) +
+                ": the scheduling attempt budget was exhausted before this candidate",
+            InvariantId::connectivity, {EntityRef::global()}});
+      }
+      break;
+    }
+    if (!run_candidate(kStrategies[candidate], nodes, nullptr)) {
+      return cancelled_attempt();
+    }
+    if (!not_reached.empty()) {
+      break;
+    }
+  }
+
+  // The strategies follow one ordering each. Before the planner claims that no
+  // ordering exists, all of them are searched.
+  if (!have_best && !saw_limit_exceeded && !saw_verification_failure && not_reached.empty() &&
+      !no_ordering_can_exist(request, evaluation, nodes)) {
+    std::vector<Node> exact_nodes = nodes;
+    for (Node& node : exact_nodes) {
+      node.predecessors.clear();
+      node.placement = placement_of(request.state, node.operation, operations);
+    }
+    for (const DependencyEdge& edge : edges) {
+      if (edge.reason == DependencyReason::structural_prerequisite) {
+        exact_nodes[index_by_step.at(edge.to.str())].predecessors.push_back(
+            index_by_step.at(edge.from.str()));
+      }
+    }
+    DeadEnds dead_ends(exact_nodes.size());
+    for (std::uint32_t candidate = 0; candidate < candidate_count && candidate < 4; ++candidate) {
+      if (!run_candidate(kStrategies[candidate], exact_nodes, &dead_ends)) {
+        return cancelled_attempt();
+      }
+      if (!have_best || saw_limit_exceeded) {
+        break;  // proven for every strategy, or out of budget
+      }
+    }
+  }
+
+  if (!have_best && !not_reached.empty()) {
+    attempt.code = RefusalCode::unsatisfiable_target;
+    attempt.summary = "target-not-reached";
+    attempt.message = not_reached;
+    attempt.rejected = std::move(rejected);
+    return attempt;
   }
 
   if (!have_best) {
     attempt.limit_exceeded = saw_limit_exceeded;
-    attempt.code = saw_limit_exceeded ? RefusalCode::search_limit_exceeded
-                                      : RefusalCode::no_safe_ordering;
-    attempt.summary = saw_limit_exceeded ? "scheduling-budget-exhausted" : "no-safe-ordering";
-    attempt.message = saw_limit_exceeded
-                          ? limit_message
-                          : "no ordering of the derived operations keeps every declared "
-                            "obligation satisfied; the blocked steps are reported with the "
-                            "obligation that blocks them";
+    if (saw_limit_exceeded) {
+      attempt.code = RefusalCode::search_limit_exceeded;
+      attempt.summary = limit_summary;
+      attempt.message = limit_message;
+    } else if (saw_verification_failure) {
+      attempt.code = RefusalCode::internal_verification_failed;
+      attempt.summary = "plan-verification-failed";
+      attempt.message = "a scheduled candidate did not pass the independent verification";
+    } else {
+      attempt.code = RefusalCode::no_safe_ordering;
+      attempt.summary = "no-safe-ordering";
+      attempt.message =
+          "no ordering of the derived operations keeps every declared "
+          "obligation satisfied; the blocked steps are reported with the "
+          "obligation that blocks them";
+    }
     if (best_failure.has_failure) {
       BlockedStep blocked;
       blocked.id = best_failure.step;
@@ -1245,93 +1592,113 @@ Attempt run_attempt(const PlanRequest& request, PlanDiagnostics& diagnostics, co
     return attempt;
   }
 
+  for (RejectedAlternative& alternative : rejected) {
+    // A plan exists, so what a strategy ran into was a dead end of its own.
+    const std::size_t at = alternative.detail.rfind(no_ordering);
+    if (alternative.code == "candidate-unsafe" && at != std::string::npos) {
+      alternative.detail =
+          alternative.detail.substr(0, at) + ": this ordering reached a state no step can leave safely";
+    }
+  }
   for (const RejectedAlternative& alternative : rejected) {
     best_plan.rejected.push_back(alternative);
   }
   attempt.success = true;
-  attempt.plan = std::move(best_plan);
   attempt.summary = "plan-generated";
   attempt.message = "plan generated under strategy " + best_plan.justification.rationale_code;
+  attempt.plan = std::move(best_plan);
   attempt.rejected = rejected;
   return attempt;
 }
 
-// Locates an instant at which every device touched by a maintenance-class
-// operation has a maintenance window open and no touched device is inside an
-// exclusion window.
+// Locates the earliest instant at which no touched device is inside an exclusion
+// window and every device touched by a maintenance-class operation has a
+// maintenance window open. Only enforced obligations are asked for.
 Result<TimestampNs> shift_instant(const PlanRequest& request,
                                   const std::vector<Operation>& operations) {
-  std::vector<TimestampNs> candidates;
-  candidates.push_back(request.planning_instant);
-  std::vector<DeviceId> subjects;
+  const bool exclusions = request.constraints.enforced(ConstraintKind::maintenance_exclusion);
+  const bool windows = request.constraints.enforced(ConstraintKind::maintenance_window);
+  struct Subject {
+    const Device* device{nullptr};
+    bool needs_window{false};
+    // Windows this plan gives the device; they are open to a later step.
+    const std::vector<MaintenanceWindow>* planned{nullptr};
+  };
+  std::map<DeviceId, Subject> subjects;
   for (const Operation& operation : operations) {
-    if (!operation.requires_maintenance_window()) {
-      continue;
-    }
-    for (const DeviceId& subject : operation.capability_subjects(request.state)) {
-      subjects.push_back(subject);
-    }
-    if (!operation.device.empty()) {
-      subjects.push_back(operation.device);
-    }
-  }
-  std::sort(subjects.begin(), subjects.end());
-  subjects.erase(std::unique(subjects.begin(), subjects.end()), subjects.end());
-  for (const DeviceId& subject : subjects) {
-    const Device* device = request.state.find_device(subject);
-    if (device == nullptr) {
-      continue;
-    }
-    for (const MaintenanceWindow& window : device->maintenance_windows) {
-      if (window.begin >= request.planning_instant) {
-        candidates.push_back(window.begin);
+    for (const DeviceId& id : executing_devices(request, operation)) {
+      const Device* device = request.state.find_device(id);
+      if (device == nullptr) {
+        continue;
+      }
+      Subject& subject = subjects[id];
+      subject.device = device;
+      if (operation.requires_maintenance_window() && operation.device == id) {
+        subject.needs_window = windows;
+      }
+      if (operation.kind == OperationKind::device_set_windows) {
+        subject.planned = &operation.maintenance_windows;
       }
     }
-    for (const ExclusionWindow& window : device->exclusions) {
-      if (window.end >= request.planning_instant) {
-        candidates.push_back(window.end);
+  }
+
+  std::vector<TimestampNs> candidates;
+  candidates.push_back(request.planning_instant);
+  auto add_candidate = [&candidates, &request](TimestampNs instant) {
+    if (instant >= request.planning_instant) {
+      candidates.push_back(instant);
+    }
+  };
+  for (const auto& [id, subject] : subjects) {
+    for (const MaintenanceWindow& window : subject.device->maintenance_windows) {
+      add_candidate(window.begin);
+    }
+    for (const ExclusionWindow& window : subject.device->exclusions) {
+      add_candidate(window.end);
+    }
+    if (subject.planned != nullptr) {
+      for (const MaintenanceWindow& window : *subject.planned) {
+        add_candidate(window.begin);
       }
     }
   }
   std::sort(candidates.begin(), candidates.end());
   candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-  for (const TimestampNs candidate : candidates) {
-    bool usable = true;
-    for (const DeviceId& subject : subjects) {
-      const Device* device = request.state.find_device(subject);
-      if (device == nullptr) {
+
+  auto usable = [&subjects, exclusions](TimestampNs instant, bool with_planned) {
+    for (const auto& [id, subject] : subjects) {
+      if (exclusions && !change_permitted_at(*subject.device, instant, nullptr)) {
+        return false;
+      }
+      if (!subject.needs_window || maintenance_permitted_at(*subject.device, instant, nullptr)) {
         continue;
       }
-      std::string reason;
-      if (!change_permitted_at(*device, candidate, &reason)) {
-        usable = false;
-        break;
-      }
-      bool needs_window = false;
-      for (const Operation& operation : operations) {
-        if (operation.requires_maintenance_window() && operation.device == subject) {
-          needs_window = true;
-          break;
-        }
-      }
-      if (needs_window && !maintenance_permitted_at(*device, candidate, &reason)) {
-        usable = false;
-        break;
+      if (!with_planned || subject.planned == nullptr ||
+          std::none_of(subject.planned->begin(), subject.planned->end(),
+                       [instant](const MaintenanceWindow& window) {
+                         return window.contains(instant);
+                       })) {
+        return false;
       }
     }
-    if (usable) {
-      return candidate;
+    return true;
+  };
+  for (const bool with_planned : {false, true}) {
+    for (const TimestampNs candidate : candidates) {
+      if (usable(candidate, with_planned)) {
+        return candidate;
+      }
     }
   }
   return Status::error(ErrorCode::unsafe_transition,
                        "no instant satisfies the maintenance windows and exclusion windows of "
-                       "every device touched by a maintenance operation");
+                       "every device touched by the plan");
 }
 
 std::vector<BlockingConstraint> minimise_blocking_core(const PlanRequest& request,
                                                        const Refusal& base,
                                                        PlanDiagnostics& diagnostics,
-                                                       const StopToken& stop) {
+                                                       const StopToken& stop, bool& undecided) {
   std::vector<BlockingConstraint> blocking;
   std::vector<std::size_t> enabled_slots;
   for (std::size_t i = 0; i < request.constraints.items.size(); ++i) {
@@ -1343,40 +1710,36 @@ std::vector<BlockingConstraint> minimise_blocking_core(const PlanRequest& reques
     return blocking;
   }
 
-  auto attempt_with = [&request, &diagnostics, &stop](const std::vector<std::size_t>& disabled,
-                                                      bool& cancelled) {
+  // Nothing when the question was not answered: cancelled, or out of budget.
+  auto attempt_with = [&request, &diagnostics, &stop, &undecided](
+                          const std::vector<std::size_t>& disabled) -> std::optional<bool> {
+    if (stop.stop_requested() || diagnostics.core_minimisation_attempts >=
+                                     request.limits.max_core_minimisation_attempts) {
+      undecided = true;
+      return std::nullopt;
+    }
     PlanRequest trial = request;
     for (const std::size_t slot : disabled) {
       trial.constraints.items[slot].enabled = false;
     }
     ++diagnostics.core_minimisation_attempts;
-    Attempt attempt = run_attempt(trial, diagnostics, stop, 1);
-    cancelled = attempt.cancelled;
+    const Attempt attempt = run_attempt(trial, trial, diagnostics, stop, 1);
+    if (!attempt.success &&
+        (attempt.cancelled || attempt.code == RefusalCode::search_limit_exceeded)) {
+      undecided = true;
+      return std::nullopt;
+    }
     return attempt.success;
   };
 
-  std::vector<std::size_t> disabled;
-  bool progress = true;
-  while (progress &&
-         diagnostics.core_minimisation_attempts < request.limits.max_core_minimisation_attempts) {
-    progress = false;
-    for (const std::size_t slot : enabled_slots) {
-      if (std::find(disabled.begin(), disabled.end(), slot) != disabled.end()) {
-        continue;
-      }
-      std::vector<std::size_t> trial = disabled;
-      trial.push_back(slot);
-      bool cancelled = false;
-      if (attempt_with(trial, cancelled)) {
-        disabled = std::move(trial);
-        progress = true;
-        break;
-      }
-      if (cancelled) {
-        return blocking;
-      }
-      if (diagnostics.core_minimisation_attempts >=
-          request.limits.max_core_minimisation_attempts) {
+  // Start from every obligation. Relaxing one of them can change which steps are
+  // derived, so a failure here still leaves the single obligations to be tried.
+  std::vector<std::size_t> disabled = enabled_slots;
+  if (!attempt_with(disabled).value_or(false)) {
+    disabled.clear();
+    for (auto slot = enabled_slots.rbegin(); slot != enabled_slots.rend(); ++slot) {
+      if (attempt_with({*slot}).value_or(false)) {
+        disabled = {*slot};
         break;
       }
     }
@@ -1384,23 +1747,18 @@ std::vector<BlockingConstraint> minimise_blocking_core(const PlanRequest& reques
   if (disabled.empty()) {
     return blocking;
   }
-
   // Irreducibility pass: a disabled item that is not needed to unblock planning
   // is re-enabled, so the reported core is minimal.
-  for (std::size_t index = 0; index < disabled.size();) {
+  for (std::size_t index = 0; index < disabled.size() && disabled.size() > 1;) {
     std::vector<std::size_t> trial;
     for (std::size_t k = 0; k < disabled.size(); ++k) {
       if (k != index) {
         trial.push_back(disabled[k]);
       }
     }
-    bool cancelled = false;
-    if (attempt_with(trial, cancelled)) {
+    if (attempt_with(trial).value_or(false)) {
       disabled = std::move(trial);
       continue;
-    }
-    if (cancelled) {
-      break;
     }
     ++index;
   }
@@ -1491,17 +1849,24 @@ PlanResult generate_plan(const PlanRequest& request, const StopToken& stop) {
         diagnostics);
   }
 
+  // Planning works on canonical collections; the plan stays bound to the request
+  // as it was supplied.
+  PlanRequest bound = request;
   PlanRequest effective = request;
+  effective.state.canonicalize();
+  effective.target.canonicalize();
+  effective.constraints.canonicalize();
+  effective.evidence.canonicalize();
   if (request.limits.allow_window_shift) {
     auto derived = derive_operations(
-        request.state, request.target,
-        EvaluationContext{request.planning_instant, &request.constraints, &request.evidence,
-                          &request.state});
+        effective.state, effective.target,
+        EvaluationContext{effective.planning_instant, &effective.constraints, &effective.evidence,
+                          &effective.state});
     if (derived.ok()) {
-      auto shifted = shift_instant(request, derived.value().operations);
+      auto shifted = shift_instant(effective, derived.value().operations);
       if (!shifted.ok()) {
         return PlanResult::from_refusal(
-            make_refusal(effective, RefusalCode::contradictory_constraints,
+            make_refusal(bound, RefusalCode::contradictory_constraints,
                          "no-permitted-maintenance-instant", shifted.status().message()),
             diagnostics);
       }
@@ -1509,33 +1874,52 @@ PlanResult generate_plan(const PlanRequest& request, const StopToken& stop) {
         diagnostics.window_shift_applied = true;
       }
       effective.planning_instant = shifted.value();
+      bound.planning_instant = shifted.value();
     }
   }
 
-  Attempt attempt = run_attempt(effective, diagnostics, stop, request.limits.max_candidates);
+  auto cancelled = [&bound, &diagnostics]() {
+    return PlanResult::from_refusal(
+        make_refusal(bound, RefusalCode::cancelled, "cancelled",
+                     "planning was cancelled before a plan was published"),
+        diagnostics);
+  };
+  Attempt attempt =
+      run_attempt(effective, bound, diagnostics, stop, request.limits.max_candidates);
+  // Asked once more after the last piece of work, whatever its outcome was: a
+  // cancelled run publishes nothing.
+  if (attempt.cancelled || stop.stop_requested()) {
+    return cancelled();
+  }
   if (attempt.success) {
     return PlanResult::from_plan(std::move(attempt.plan), diagnostics);
   }
-  if (attempt.cancelled) {
-    return PlanResult::from_refusal(
-        make_refusal(effective, RefusalCode::cancelled, "cancelled", attempt.message),
-        diagnostics);
-  }
 
-  Refusal refusal = make_refusal(effective, attempt.code, attempt.summary, attempt.message);
+  Refusal refusal = make_refusal(bound, attempt.code, attempt.summary, attempt.message);
   refusal.blocked_steps = attempt.blocked;
   refusal.residual_violations = attempt.residual;
   refusal.rejected = attempt.rejected;
-  if (attempt.code == RefusalCode::no_safe_ordering ||
-      attempt.code == RefusalCode::unsafe_initial_state ||
-      attempt.code == RefusalCode::contradictory_constraints) {
-    refusal.blocking = minimise_blocking_core(effective, refusal, diagnostics, stop);
+  const bool search_core = attempt.code == RefusalCode::no_safe_ordering ||
+                           attempt.code == RefusalCode::unsafe_initial_state ||
+                           attempt.code == RefusalCode::contradictory_constraints;
+  bool undecided = false;
+  if (search_core) {
+    refusal.blocking = minimise_blocking_core(effective, refusal, diagnostics, stop, undecided);
+    if (stop.stop_requested()) {
+      return cancelled();
+    }
   }
   std::sort(refusal.residual_violations.begin(), refusal.residual_violations.end());
   std::sort(refusal.blocked_steps.begin(), refusal.blocked_steps.end(),
             [](const BlockedStep& lhs, const BlockedStep& rhs) { return lhs.id < rhs.id; });
   std::sort(refusal.rejected.begin(), refusal.rejected.end());
-  if (refusal.blocking.empty() && !refusal.residual_violations.empty()) {
+  if (search_core && undecided) {
+    refusal.justification.notes.push_back(
+        refusal.blocking.empty()
+            ? "the search for the blocking obligations ended at its budget before it named one"
+            : "the search for the blocking obligations ended at its budget; the reported set may "
+              "not be minimal");
+  } else if (search_core && refusal.blocking.empty()) {
     refusal.justification.notes.push_back(
         "no single declared obligation could be relaxed to obtain a plan; the block is "
         "structural");

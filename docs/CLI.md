@@ -58,7 +58,7 @@ exit codes: 0 success, 1 refused (no safe plan exists), 2 usage, 3 invalid docum
 | `compare` | `--left PATH --right PATH` | Step-level difference between two artifacts |
 | `validate` | `--plan PATH --input PATH` | Invalidation decision plus re-verification; `--exhaustive` replays every interleaving |
 | `replan` | `--plan PATH --observed PATH --input PATH` | Optional `--out PATH` and `--mode rollback` |
-| `rollback` | `--plan PATH --observed PATH --input PATH` | Routed to the same code path as `replan`; pass `--mode rollback` for the rollback lineage (see below) |
+| `rollback` | `--plan PATH --observed PATH --input PATH` | `replan` with `--mode rollback` preselected (see below). Optional `--out PATH` |
 | `inspect` | `--plan PATH` | Content, binding, integrity and an explicit freshness warning |
 | `scan` | `--directory PATH` | Reports readable and unreadable artifacts, including orphaned partial writes |
 | `version` | none | Product, version, artifact/schema identities |
@@ -74,6 +74,8 @@ Argument handling:
   a JSON switch: `cplan version --json=true` still prints the text form.
 * Positional arguments after the command are collected but no command reads
   them.
+* An option the command does not have, an option given twice, or an `--out` that
+  names one of the documents the command reads is a usage error (exit 2).
 * Relative paths are resolved against the process working directory; the
   examples below assume the repository root.
 
@@ -379,9 +381,9 @@ plan plan-ladder-42 generation 1 (initial lineage)
   planning instant: 1000000000
   topology generation: 11, authority 'fabric-authority' generation 3
   objective: stages=2 risk=100 churn=5 maintenance=0ns
-  verification digest: 6cbdb80a2a54729db4db7aeb607401d1fce65746cf3885183b13f023f6b350d6
-  content digest:      24bed3ee4377bf6bdeb516eeb4838ded4116007c4c9d22bdc8f04da13f51e6e3
-  stage 0 (stage-width-bound, 20 verified interleaving(s)):
+  verification digest: e7f916a1e65dfd810593b372e3a4b4aa6e8179676930120ed07c2c7eb2931513
+  content digest:      38678631d1fd68ba9f3d50e361c888846606a1c4614411cb34eeb54e92819d4f
+  stage 0 (stage-width-bound, 24 verified interleaving(s)):
     - step-1733db7eea8b875d8ab43c8c policy-bind p-change-window scope=global value=maintenance-window-mandatory reason=target-ensure
     - step-1be6c442fac955ff7b983386 link-set-capacity l-a1 ep-a--mid-1 capacity=15000 reason=target-capacity
     - step-4f88082fd1d7e6a92d2b69d2 link-set-capacity l-1b mid-1--ep-b capacity=15000 reason=target-capacity
@@ -412,8 +414,8 @@ adds the verification report and `--out` records the artifact path it wrote.
         "index": 0,
         "rationale": "stage-width-bound",
         "steps": [ ... (truncated) ],
-        "verifiedApplications": 80,
-        "verifiedPermutations": 20
+        "verifiedApplications": 96,
+        "verifiedPermutations": 24
       },
       ... (truncated)
     ]
@@ -427,7 +429,7 @@ adds the verification report and `--out` records the artifact path it wrote.
     "ok": true,
     "permutationsVerified": 25,
     "stepsApplied": 97,
-    "traceDigest": "6c46c395fcb7b3275c5ca20e9aa38cef5a3dbef327f1b770dacbef229375a65f",
+    "traceDigest": "eae98a642d1e65f6ae34487f995f3f87f206844279eaf439d8595f6e5654540c",
     "violations": []
   }
 }
@@ -449,11 +451,11 @@ plan plan-ladder-42 generation 1 (initial lineage)
   planning instant: 1000000000
   topology generation: 11, authority 'fabric-authority' generation 3
   objective: stages=2 risk=100 churn=5 maintenance=0ns
-  verification digest: 6cbdb80a2a54729db4db7aeb607401d1fce65746cf3885183b13f023f6b350d6
-  content digest:      24bed3ee4377bf6bdeb516eeb4838ded4116007c4c9d22bdc8f04da13f51e6e3
+  verification digest: e7f916a1e65dfd810593b372e3a4b4aa6e8179676930120ed07c2c7eb2931513
+  content digest:      38678631d1fd68ba9f3d50e361c888846606a1c4614411cb34eeb54e92819d4f
   ... (truncated)
   integrity: verified (yes), payload 6904 bytes
-  artifact payload digest: 1caa561c54f658523e80654fbcba4a6993fc9cb27b71f2a301adb5dc5ed69e16
+  artifact payload digest: 8bdd61c9259db413a0f830e1ae8553c84d6786ab17b8c09603acc0abd5ab6d8d
   freshness: NOT assumed - run 'validate' against current state
 ```
 
@@ -524,8 +526,8 @@ compensation step and the dropped already-applied step.
 ```text
 $ cplan compare --left <out>\p.cplan --right <out>\p.cplan
 plans are identical (left: 5 steps in 2 stages; right: 5 steps in 2 stages)
-left content:  24bed3ee4377bf6bdeb516eeb4838ded4116007c4c9d22bdc8f04da13f51e6e3
-right content: 24bed3ee4377bf6bdeb516eeb4838ded4116007c4c9d22bdc8f04da13f51e6e3
+left content:  38678631d1fd68ba9f3d50e361c888846606a1c4614411cb34eeb54e92819d4f
+right content: 38678631d1fd68ba9f3d50e361c888846606a1c4614411cb34eeb54e92819d4f
 no step-level differences
 ```
 
@@ -541,8 +543,8 @@ plan plan-ladder-42 generation 2 (replan lineage)
   planning instant: 1000000000
   topology generation: 12, authority 'fabric-authority' generation 3
   objective: stages=2 risk=100 churn=4 maintenance=0ns
-  verification digest: f7b0c968579b1ee8be700bc9746e044082b60e8c14cd1a4300a89704a8cbe413
-  content digest:      75ebf3e1d87594c2d6461366b8c893fcd40c8f83a97b3830cddaa91da06b0ecf
+  verification digest: e49a3f31bcff8a0d02117b838fd1b6a504e01b77a0e180f85df6b49c672193df
+  content digest:      d6182efc21641f372fded84582560fe7b960d30d4e89739945d67e775989e0ba
   stage 0 (compensate-partially-applied-steps, 1 verified interleaving(s)):
     - step-c86032a257f05c6165b6dbeb link-set-capacity l-1b mid-1--ep-b capacity=10000 reason=compensate:step-4f88082fd1d7e6a92d2b69d2
   stage 1 (independent-parallel-group, 24 verified interleaving(s)):
@@ -577,9 +579,9 @@ hidden or trusted. With at least one unreadable entry the command exits 1.
 
 ```text
 $ cplan scan --directory <out>
-<out>\c.cplan  OK  b56f022a53d6fea8
+<out>\c.cplan  OK  cdf28c54498a94d8
 <out>\junk.cplan  UNREADABLE  truncated: artifact is shorter than the minimum envelope size
-<out>\p.cplan  OK  1caa561c54f65852
+<out>\p.cplan  OK  8bdd61c9259db413
 <out>\stale.cplan.partial-42-0  UNREADABLE  incomplete publication: orphaned partial file (a writer did not finish)
 2 readable, 2 unreadable
 [exit 1]
@@ -625,7 +627,7 @@ candidate's 100, so it lost on the second metric.
 | `maxSteps` | 4096 | Maximum number of derived operations a plan may contain | Refusal `search-limit-exceeded` / `step-budget-exceeded`, exit 1 |
 | `maxCandidates` | 4 | Number of candidate orderings evaluated; must be within 1..16, and only the four built-in strategies exist (`safety-first`, `unlock-first`, `maintenance-first`, `reverse-canonical`), so at most four are ever run | Fewer alternatives reported; never a silent unsafe plan |
 | `maxStageWidth` | 4 | Maximum steps grouped into one stage; must be within 1..5 so that exhaustive interleaving replay stays bounded | The scheduler closes the stage and starts another; a value outside 1..5 is rejected with exit 3 |
-| `maxSchedulingAttempts` | 64 | Accepted and required to be positive; not consulted by the current scheduler | No effect in this build |
+| `maxSchedulingAttempts` | 64 | Maximum number of candidate orderings scheduled in one run, the search for the blocking core included; must be positive | The best finished candidate is kept; without one the run refuses with `search-limit-exceeded` |
 | `maxCoreMinimisationAttempts` | 64 | Bounds the search that minimises the blocking constraint core reported in a refusal | The reported core stops shrinking; the refusal is still emitted |
 | `maxPermutationChecks` | 2000000 | Total interleavings replayed while proving a stage safe | Candidate aborts with `permutation verification budget exhausted` |
 | `maxStatesVisited` | 2000000 | Total state applications visited during scheduling and interleaving checks | Candidate aborts with `state budget exhausted during interleaving verification` |
@@ -707,9 +709,11 @@ else happens:
 | --- | --- | --- |
 | Plan identity | `planId` must equal the artifact's plan id | Refusal `stale_input`, exit 1 |
 | Plan generation | `planGeneration` must equal the artifact's generation | Refusal `stale_input` |
+| Authority identity | `state.authority` must equal the plan's authority | Refusal `stale_input` |
 | Authority generation | `authorityGeneration` must be at least the plan's authority generation | Refusal `stale_input` |
 | Topology generation | `observedGeneration` must be at least the plan's topology generation | Refusal `stale_input` |
 | Boot incarnation | `bootIncarnation` must equal the plan's boot incarnation | Refusal `stale_input` |
+| Epoch | `state.epoch` must be at least the plan's epoch, and `observedEpoch` must equal `state.epoch` unless it is `0` | Refusal `stale_input` |
 | Self-consistency | `authorityGeneration` must equal `state.authorityGeneration`, and `observedGeneration` must equal `state.topologyGeneration` | Exit 3 |
 | Attempts | Plan generation and every attempt number must be non-zero; one observation per step | Exit 3 |
 
@@ -741,9 +745,7 @@ with `no_safe_ordering` / `compensation-unsafe` instead of continuing.
 
 Rollback builds the plan that returns the fabric to the state the prior plan
 started from: the observed state is the start and the pre-plan state is the
-target, with lineage kind `rollback`. It is selected with
-`cplan replan --mode rollback ...`; the `rollback` subcommand currently enters
-the same code path as `replan` without setting that mode, so
-`cplan rollback ...` produces replan lineage unless `--mode rollback` is given
-explicitly. Both forms refuse if the supplied request does not describe the
+target, with lineage kind `rollback`. It is selected with the `rollback`
+subcommand or with `cplan replan --mode rollback ...`; `--mode` accepts only
+`replan` and `rollback`. Both forms refuse if the supplied request does not describe the
 state the prior plan started from (`rollback-origin-mismatch`).

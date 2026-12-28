@@ -40,6 +40,63 @@ Status duplicate(const char* kind, const std::string& identity) {
                        std::string("duplicate target ") + kind + " entry: " + identity);
 }
 
+Status empty_identity(const char* kind) {
+  return Status::error(ErrorCode::invalid_argument,
+                       std::string("target ") + kind + " entry has an empty identity");
+}
+
+// The planner writes these texts into steps, and a plan artifact with a longer
+// one could not be read back.
+Status too_long(const char* what, const std::string& identity) {
+  return Status::error(ErrorCode::size_limit,
+                       std::string("target ") + what + " of '" + identity + "' is too long");
+}
+
+template <class T, class Less>
+bool strictly_sorted(const std::vector<T>& values, Less less) {
+  for (std::size_t i = 1; i < values.size(); ++i) {
+    if (!less(values[i - 1], values[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool config_before(const DesiredConfig& lhs, const DesiredConfig& rhs) {
+  if (lhs.device != rhs.device) return lhs.device < rhs.device;
+  return lhs.key < rhs.key;
+}
+
+// Whether canonicalize() would leave the target as it is.
+bool is_canonical(const TargetIntent& target) {
+  const auto by_id = [](const auto& lhs, const auto& rhs) { return lhs.id < rhs.id; };
+  const auto by_value = [](const auto& lhs, const auto& rhs) { return lhs < rhs; };
+  if (!strictly_sorted(target.devices, by_id) || !strictly_sorted(target.links, by_id) ||
+      !strictly_sorted(target.routes, by_id) || !strictly_sorted(target.workloads, by_id) ||
+      !strictly_sorted(target.policies, by_id) ||
+      !strictly_sorted(target.configs, config_before)) {
+    return false;
+  }
+  for (const DesiredDevice& desired : target.devices) {
+    if (!strictly_sorted(desired.exclusions, by_value) ||
+        !strictly_sorted(desired.maintenance_windows, by_value)) {
+      return false;
+    }
+  }
+  for (const DesiredLink& desired : target.links) {
+    if (!strictly_sorted(desired.spec.transit_domains, by_value)) {
+      return false;
+    }
+  }
+  for (const DesiredWorkload& desired : target.workloads) {
+    if (!strictly_sorted(desired.bindings, by_value) ||
+        !strictly_sorted(desired.requirements.forbidden_domains, by_value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 Result<void> TargetIntent::validate() const {
@@ -64,8 +121,23 @@ Result<void> TargetIntent::validate() const {
       return Status::error(ErrorCode::invalid_argument,
                            "target device '" + desired.id.str() + "' has no failure domain");
     }
+    if (desired.action == DesiredAction::ensure &&
+        desired.spec.termination_capacity < desired.spec.termination_reserved) {
+      return Status::error(ErrorCode::capacity_exceeded,
+                           "target device '" + desired.id.str() +
+                               "' reserved capacity exceeds capacity");
+    }
+    if (desired.spec.profile_code.size() > kMaxTokenBytes) {
+      return too_long("profile code", desired.id.str());
+    }
     std::set<std::string> window_ids;
     for (const ExclusionWindow& window : desired.exclusions) {
+      if (window.id.empty()) {
+        return empty_identity("exclusion window");
+      }
+      if (window.reason_code.size() > kMaxTokenBytes) {
+        return too_long("exclusion reason", desired.id.str());
+      }
       if (window.end <= window.begin) {
         return Status::error(ErrorCode::invalid_argument,
                              "target exclusion window on device '" + desired.id.str() +
@@ -77,6 +149,12 @@ Result<void> TargetIntent::validate() const {
       }
     }
     for (const MaintenanceWindow& window : desired.maintenance_windows) {
+      if (window.id.empty()) {
+        return empty_identity("maintenance window");
+      }
+      if (window.ticket_code.size() > kMaxTokenBytes) {
+        return too_long("maintenance ticket", desired.id.str());
+      }
       if (window.end <= window.begin) {
         return Status::error(ErrorCode::invalid_argument,
                              "target maintenance window on device '" + desired.id.str() +
@@ -90,6 +168,9 @@ Result<void> TargetIntent::validate() const {
   }
 
   for (const DesiredLink& desired : links) {
+    if (desired.id.empty()) {
+      return empty_identity("link");
+    }
     if (desired.action == DesiredAction::remove) {
       continue;
     }
@@ -101,9 +182,17 @@ Result<void> TargetIntent::validate() const {
       return Status::error(ErrorCode::invalid_argument,
                            "target link '" + desired.id.str() + "' has identical endpoints");
     }
+    if (desired.spec.capacity < desired.spec.reserved) {
+      return Status::error(ErrorCode::capacity_exceeded,
+                           "target link '" + desired.id.str() +
+                               "' reserved capacity exceeds capacity");
+    }
   }
 
   for (const DesiredRoute& desired : routes) {
+    if (desired.id.empty()) {
+      return empty_identity("route");
+    }
     if (desired.action == DesiredAction::remove) {
       continue;
     }
@@ -118,6 +207,12 @@ Result<void> TargetIntent::validate() const {
   }
 
   for (const DesiredWorkload& desired : workloads) {
+    if (desired.id.empty()) {
+      return empty_identity("workload");
+    }
+    if (desired.contract_code.size() > kMaxTokenBytes) {
+      return too_long("contract code", desired.id.str());
+    }
     std::set<std::string> bound;
     for (const RouteBinding& binding : desired.bindings) {
       if (binding.route.empty()) {
@@ -133,6 +228,12 @@ Result<void> TargetIntent::validate() const {
   }
 
   for (const DesiredPolicy& desired : policies) {
+    if (desired.id.empty()) {
+      return empty_identity("policy");
+    }
+    if (desired.value_code.size() > kMaxTokenBytes) {
+      return too_long("policy value", desired.id.str());
+    }
     if (desired.target.scope == PolicyScope::global) {
       if (!desired.target.identity.empty()) {
         return Status::error(ErrorCode::invalid_argument,
@@ -165,6 +266,9 @@ Result<void> TargetIntent::validate() const {
         return Status::error(ErrorCode::invalid_argument,
                              "target config entry requires a device and a key");
       }
+      if (desired.value_code.size() > kMaxTokenBytes) {
+        return too_long("config value", desired.key.str());
+      }
       if (!seen.insert({desired.device, desired.key}).second) {
         return Status::error(ErrorCode::duplicate_identity,
                              "duplicate target config entry for key '" + desired.key.str() +
@@ -178,7 +282,14 @@ Result<void> TargetIntent::validate() const {
 
 Digest TargetIntent::digest() const {
   CanonicalEncoder encoder;
-  encode(encoder);
+  if (is_canonical(*this)) {
+    encode(encoder);
+  } else {
+    // The same intent has one digest, in whatever order it was written down.
+    TargetIntent canonical = *this;
+    canonical.canonicalize();
+    canonical.encode(encoder);
+  }
   return encoder.digest();
 }
 
@@ -193,10 +304,7 @@ void TargetIntent::canonicalize() {
             [](const DesiredWorkload& lhs, const DesiredWorkload& rhs) { return lhs.id < rhs.id; });
   std::sort(policies.begin(), policies.end(),
             [](const DesiredPolicy& lhs, const DesiredPolicy& rhs) { return lhs.id < rhs.id; });
-  std::sort(configs.begin(), configs.end(), [](const DesiredConfig& lhs, const DesiredConfig& rhs) {
-    if (lhs.device != rhs.device) return lhs.device < rhs.device;
-    return lhs.key < rhs.key;
-  });
+  std::sort(configs.begin(), configs.end(), config_before);
   for (DesiredDevice& desired : devices) {
     std::sort(desired.exclusions.begin(), desired.exclusions.end());
     std::sort(desired.maintenance_windows.begin(), desired.maintenance_windows.end());

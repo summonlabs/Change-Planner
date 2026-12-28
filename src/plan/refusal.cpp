@@ -41,7 +41,7 @@ BlockingConstraint BlockingConstraint::decode(CanonicalDecoder& in) {
   value.invariant = static_cast<InvariantId>(raw_invariant);
   value.message = in.get_text();
   value.justification_code = in.get_text();
-  const std::uint32_t count = in.get_count(6);
+  const std::uint32_t count = in.get_count(5);  // kind and length
   if (!in.ok()) {
     return value;
   }
@@ -99,7 +99,7 @@ std::vector<Violation> decode_violations(CanonicalDecoder& in) {
     violation.severity = static_cast<Severity>(raw_severity);
     violation.detail_code = in.get_text();
     violation.message = in.get_text();
-    const std::uint32_t evidence_count = in.get_count(6);
+    const std::uint32_t evidence_count = in.get_count(5);  // kind and length
     if (!in.ok()) {
       return {};
     }

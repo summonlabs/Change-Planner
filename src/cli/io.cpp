@@ -1,7 +1,9 @@
 #include "change_planner/cli/io.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "change_planner/persist/artifact.hpp"
@@ -86,10 +88,55 @@ Result<std::uint64_t> optional_uint(const JsonValue& object, const char* key,
   if (!value.is_number()) {
     return document_error(std::string("member '") + key + "' must be a number");
   }
-  if (value.is_integer() && value.kind() == JsonKind::integer_signed && value.as_int64(-1) < 0) {
+  if (value.kind() == JsonKind::real) {
+    // 1e4 is an integer in another spelling. A fraction would be cut off, and a
+    // number outside the exact range would silently become the default.
+    const double real = value.as_double();
+    constexpr double kLargestExact = 9007199254740992.0;  // 2^53
+    if (!(real >= 0.0 && real <= kLargestExact && std::floor(real) == real)) {
+      return document_error(std::string("member '") + key + "' must be a non-negative integer");
+    }
+    return static_cast<std::uint64_t>(real);
+  }
+  if (value.kind() == JsonKind::integer_signed && value.as_int64(-1) < 0) {
     return document_error(std::string("member '") + key + "' must not be negative");
   }
   return value.as_uint64(fallback);
+}
+
+// Members the model keeps in 32 bits. A larger number is refused: cut down to its
+// low half, a requirement of 4294967296 paths would become a requirement of none.
+Result<std::uint32_t> optional_uint32(const JsonValue& object, const char* key,
+                                      std::uint32_t fallback) {
+  auto value = optional_uint(object, key, fallback);
+  if (!value.ok()) {
+    return value.status();
+  }
+  if (value.value() > std::numeric_limits<std::uint32_t>::max()) {
+    return document_error(std::string("member '") + key + "' is out of range (at most " +
+                          std::to_string(std::numeric_limits<std::uint32_t>::max()) + ")");
+  }
+  return static_cast<std::uint32_t>(value.value());
+}
+
+// Instants are signed nanoseconds: a larger number would become an instant before
+// the epoch.
+Result<TimestampNs> to_timestamp(std::uint64_t value, const char* key) {
+  constexpr auto kLatest =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  if (value > kLatest) {
+    return document_error(std::string("member '") + key + "' is out of range (at most " +
+                          std::to_string(kLatest) + ")");
+  }
+  return TimestampNs(static_cast<std::int64_t>(value));
+}
+
+Result<TimestampNs> require_timestamp(const JsonValue& object, const char* key) {
+  auto value = require_uint(object, key);
+  if (!value.ok()) {
+    return value.status();
+  }
+  return to_timestamp(value.value(), key);
 }
 
 Result<bool> optional_bool(const JsonValue& object, const char* key, bool fallback) {
@@ -184,12 +231,12 @@ Result<ExclusionWindow> parse_exclusion(const JsonValue& value) {
   auto id = parse_identity<WindowId>(value, "id");
   if (!id.ok()) return id.status();
   window.id = id.value();
-  auto begin = require_uint(value, "begin");
+  auto begin = require_timestamp(value, "begin");
   if (!begin.ok()) return begin.status();
-  window.begin = TimestampNs(static_cast<std::int64_t>(begin.value()));
-  auto end = require_uint(value, "end");
+  window.begin = begin.value();
+  auto end = require_timestamp(value, "end");
   if (!end.ok()) return end.status();
-  window.end = TimestampNs(static_cast<std::int64_t>(end.value()));
+  window.end = end.value();
   auto reason = optional_string(value, "reason", "");
   if (!reason.ok()) return reason.status();
   window.reason_code = reason.value();
@@ -201,12 +248,12 @@ Result<MaintenanceWindow> parse_maintenance_window(const JsonValue& value) {
   auto id = parse_identity<WindowId>(value, "id");
   if (!id.ok()) return id.status();
   window.id = id.value();
-  auto begin = require_uint(value, "begin");
+  auto begin = require_timestamp(value, "begin");
   if (!begin.ok()) return begin.status();
-  window.begin = TimestampNs(static_cast<std::int64_t>(begin.value()));
-  auto end = require_uint(value, "end");
+  window.begin = begin.value();
+  auto end = require_timestamp(value, "end");
   if (!end.ok()) return end.status();
-  window.end = TimestampNs(static_cast<std::int64_t>(end.value()));
+  window.end = end.value();
   auto ticket = optional_string(value, "ticket", "");
   if (!ticket.ok()) return ticket.status();
   window.ticket_code = ticket.value();
@@ -248,9 +295,9 @@ Result<DeviceSpec> parse_device_spec(const JsonValue& value) {
   auto capabilities = parse_capabilities(value, "capabilities");
   if (!capabilities.ok()) return capabilities.status();
   spec.capabilities = capabilities.value();
-  auto concurrency = optional_uint(value, "maxConcurrentChanges", 1);
+  auto concurrency = optional_uint32(value, "maxConcurrentChanges", 1);
   if (!concurrency.ok()) return concurrency.status();
-  spec.max_concurrent_changes = static_cast<std::uint32_t>(concurrency.value());
+  spec.max_concurrent_changes = concurrency.value();
   auto profile = optional_string(value, "profileCode", "");
   if (!profile.ok()) return profile.status();
   spec.profile_code = profile.value();
@@ -300,9 +347,9 @@ Result<LinkSpec> parse_link_spec(const JsonValue& value) {
   auto reserved = optional_uint(value, "reserved", 0);
   if (!reserved.ok()) return reserved.status();
   spec.reserved = CapacityUnits(reserved.value());
-  auto latency = optional_uint(value, "latencyClass", 0);
+  auto latency = optional_uint32(value, "latencyClass", 0);
   if (!latency.ok()) return latency.status();
-  spec.latency_class = static_cast<std::uint32_t>(latency.value());
+  spec.latency_class = latency.value();
   auto domains = parse_domains(value, "transitDomains");
   if (!domains.ok()) return domains.status();
   spec.transit_domains = domains.value();
@@ -381,12 +428,12 @@ Result<WorkloadRequirements> parse_requirements(const JsonValue& value) {
   auto connectivity = optional_bool(value, "requireConnectivity", true);
   if (!connectivity.ok()) return connectivity.status();
   requirements.require_connectivity = connectivity.value();
-  auto domains = optional_uint(value, "minDisjointDomains", 0);
+  auto domains = optional_uint32(value, "minDisjointDomains", 0);
   if (!domains.ok()) return domains.status();
-  requirements.min_disjoint_domains = static_cast<std::uint32_t>(domains.value());
-  auto paths = optional_uint(value, "minLinkDisjointPaths", 0);
+  requirements.min_disjoint_domains = domains.value();
+  auto paths = optional_uint32(value, "minLinkDisjointPaths", 0);
   if (!paths.ok()) return paths.status();
-  requirements.min_link_disjoint_paths = static_cast<std::uint32_t>(paths.value());
+  requirements.min_link_disjoint_paths = paths.value();
   auto guaranteed = optional_uint(value, "minGuaranteedCapacity", 0);
   if (!guaranteed.ok()) return guaranteed.status();
   requirements.min_guaranteed_capacity = CapacityUnits(guaranteed.value());
@@ -480,11 +527,14 @@ Result<DesiredAction> parse_action(const JsonValue& value, const char* fallback)
 
 Result<TimestampNs> optional_timestamp(const JsonValue& object, const char* key,
                                        TimestampNs fallback) {
-  auto value = optional_uint(object, key, static_cast<std::uint64_t>(fallback.value()));
-  if (!value.ok()) {
-    return value.status();
+  auto member = optional_member(object, key);
+  if (!member.ok()) {
+    return member.status();
   }
-  return TimestampNs(static_cast<std::int64_t>(value.value()));
+  if (member.value() == nullptr) {
+    return fallback;
+  }
+  return require_timestamp(object, key);
 }
 
 }  // namespace
@@ -836,12 +886,12 @@ Result<SafetyConstraints> parse_constraints_document(const JsonValue& document) 
       return document_error("constraint headroom must be within 0..1000 permille");
     }
     item.headroom = Permille(static_cast<std::uint32_t>(headroom.value()));
-    auto concurrency = optional_uint(element, "maxConcurrentChanges", 1);
+    auto concurrency = optional_uint32(element, "maxConcurrentChanges", 1);
     if (!concurrency.ok()) return concurrency.status();
-    item.max_concurrent_changes = static_cast<std::uint32_t>(concurrency.value());
-    auto domains = optional_uint(element, "maxDomainsInMaintenance", 1);
+    item.max_concurrent_changes = concurrency.value();
+    auto domains = optional_uint32(element, "maxDomainsInMaintenance", 1);
     if (!domains.ok()) return domains.status();
-    item.max_domains_in_maintenance = static_cast<std::uint32_t>(domains.value());
+    item.max_domains_in_maintenance = domains.value();
     auto parameter = optional_string(element, "parameter", "");
     if (!parameter.ok()) return parameter.status();
     item.parameter_code = parameter.value();
@@ -869,13 +919,12 @@ Result<SafetyConstraints> parse_constraints_document(const JsonValue& document) 
       auto units = optional_uint(element, "requiredUnits", 0);
       if (!units.ok()) return units.status();
       contract.required_units = CapacityUnits(units.value());
-      auto domains = optional_uint(element, "minDisjointDomains", 0);
+      auto domains = optional_uint32(element, "minDisjointDomains", 0);
       if (!domains.ok()) return domains.status();
-      contract.min_disjoint_domains = static_cast<std::uint32_t>(domains.value());
-      auto maintenance = optional_uint(element, "maxSimultaneousDomainMaintenance", 1);
+      contract.min_disjoint_domains = domains.value();
+      auto maintenance = optional_uint32(element, "maxSimultaneousDomainMaintenance", 1);
       if (!maintenance.ok()) return maintenance.status();
-      contract.max_simultaneous_domain_maintenance =
-          static_cast<std::uint32_t>(maintenance.value());
+      contract.max_simultaneous_domain_maintenance = maintenance.value();
       auto forbid = optional_bool(element, "forbidConcurrentChangesInSameDomain", true);
       if (!forbid.ok()) return forbid.status();
       contract.forbid_concurrent_changes_in_same_domain = forbid.value();
@@ -890,21 +939,21 @@ Result<SafetyConstraints> parse_constraints_document(const JsonValue& document) 
   if (!tolerance.ok()) return tolerance.status();
   if (tolerance.value() != nullptr) {
     const JsonValue& value = *tolerance.value();
-    auto topology = optional_uint(value, "topologyDrift", 0);
+    auto topology = optional_uint32(value, "topologyDrift", 0);
     if (!topology.ok()) return topology.status();
-    constraints.tolerance.topology_drift = Permille(static_cast<std::uint32_t>(topology.value()));
-    auto capacity = optional_uint(value, "capacityDrift", 0);
+    constraints.tolerance.topology_drift = Permille(topology.value());
+    auto capacity = optional_uint32(value, "capacityDrift", 0);
     if (!capacity.ok()) return capacity.status();
-    constraints.tolerance.capacity_drift = Permille(static_cast<std::uint32_t>(capacity.value()));
-    auto demand = optional_uint(value, "demandDrift", 0);
+    constraints.tolerance.capacity_drift = Permille(capacity.value());
+    auto demand = optional_uint32(value, "demandDrift", 0);
     if (!demand.ok()) return demand.status();
-    constraints.tolerance.demand_drift = Permille(static_cast<std::uint32_t>(demand.value()));
-    auto added = optional_uint(value, "maxAddedEntities", 0);
+    constraints.tolerance.demand_drift = Permille(demand.value());
+    auto added = optional_uint32(value, "maxAddedEntities", 0);
     if (!added.ok()) return added.status();
-    constraints.tolerance.max_added_entities = static_cast<std::uint32_t>(added.value());
-    auto removed = optional_uint(value, "maxRemovedEntities", 0);
+    constraints.tolerance.max_added_entities = added.value();
+    auto removed = optional_uint32(value, "maxRemovedEntities", 0);
     if (!removed.ok()) return removed.status();
-    constraints.tolerance.max_removed_entities = static_cast<std::uint32_t>(removed.value());
+    constraints.tolerance.max_removed_entities = removed.value();
     auto growth = optional_bool(value, "allowCapabilityGrowth", false);
     if (!growth.ok()) return growth.status();
     constraints.tolerance.allow_capability_growth = growth.value();
@@ -991,22 +1040,22 @@ Result<PlanningLimits> parse_limits(const JsonValue& document) {
     return limits;
   }
   const JsonValue& value = *member.value();
-  auto steps = optional_uint(value, "maxSteps", limits.max_steps);
+  auto steps = optional_uint32(value, "maxSteps", limits.max_steps);
   if (!steps.ok()) return steps.status();
-  limits.max_steps = static_cast<std::uint32_t>(steps.value());
-  auto candidates = optional_uint(value, "maxCandidates", limits.max_candidates);
+  limits.max_steps = steps.value();
+  auto candidates = optional_uint32(value, "maxCandidates", limits.max_candidates);
   if (!candidates.ok()) return candidates.status();
-  limits.max_candidates = static_cast<std::uint32_t>(candidates.value());
-  auto width = optional_uint(value, "maxStageWidth", limits.max_stage_width);
+  limits.max_candidates = candidates.value();
+  auto width = optional_uint32(value, "maxStageWidth", limits.max_stage_width);
   if (!width.ok()) return width.status();
-  limits.max_stage_width = static_cast<std::uint32_t>(width.value());
-  auto attempts = optional_uint(value, "maxSchedulingAttempts", limits.max_scheduling_attempts);
+  limits.max_stage_width = width.value();
+  auto attempts = optional_uint32(value, "maxSchedulingAttempts", limits.max_scheduling_attempts);
   if (!attempts.ok()) return attempts.status();
-  limits.max_scheduling_attempts = static_cast<std::uint32_t>(attempts.value());
-  auto core = optional_uint(value, "maxCoreMinimisationAttempts",
-                            limits.max_core_minimisation_attempts);
+  limits.max_scheduling_attempts = attempts.value();
+  auto core = optional_uint32(value, "maxCoreMinimisationAttempts",
+                              limits.max_core_minimisation_attempts);
   if (!core.ok()) return core.status();
-  limits.max_core_minimisation_attempts = static_cast<std::uint32_t>(core.value());
+  limits.max_core_minimisation_attempts = core.value();
   auto permutations = optional_uint(value, "maxPermutationChecks", limits.max_permutation_checks);
   if (!permutations.ok()) return permutations.status();
   limits.max_permutation_checks = permutations.value();
@@ -1080,9 +1129,9 @@ Result<ObservedExecution> parse_observed_execution(const JsonValue& document) {
   auto generation = require_uint(document, "planGeneration");
   if (!generation.ok()) return generation.status();
   observed.plan_generation = PlanGeneration(generation.value());
-  auto attempt = optional_uint(document, "attempt", 1);
+  auto attempt = optional_uint32(document, "attempt", 1);
   if (!attempt.ok()) return attempt.status();
-  observed.attempt = AttemptNumber(static_cast<std::uint32_t>(attempt.value()));
+  observed.attempt = AttemptNumber(attempt.value());
   auto authority = optional_uint(document, "authorityGeneration", 0);
   if (!authority.ok()) return authority.status();
   observed.authority_generation = AuthorityGeneration(authority.value());
@@ -1113,9 +1162,9 @@ Result<ObservedExecution> parse_observed_execution(const JsonValue& document) {
       auto step = parse_identity<StepId>(element, "step");
       if (!step.ok()) return step.status();
       observation.step = step.value();
-      auto step_attempt = optional_uint(element, "attempt", 1);
+      auto step_attempt = optional_uint32(element, "attempt", 1);
       if (!step_attempt.ok()) return step_attempt.status();
-      observation.attempt = AttemptNumber(static_cast<std::uint32_t>(step_attempt.value()));
+      observation.attempt = AttemptNumber(step_attempt.value());
       auto outcome_token = optional_string(element, "outcome", "unknown");
       if (!outcome_token.ok()) return outcome_token.status();
       auto outcome = parse_step_outcome(outcome_token.value());
@@ -1219,7 +1268,7 @@ JsonValue plan_summary_to_json(const Plan& plan) {
   members.emplace_back("parentGeneration", JsonValue::make_uint(plan.lineage.parent_generation.value()));
   members.emplace_back("observedAttempt", JsonValue::make_uint(plan.lineage.observed_attempt.value()));
   members.emplace_back("planningInstant",
-                       JsonValue::make_uint(static_cast<std::uint64_t>(plan.planning_instant.value())));
+                       JsonValue::make_int(plan.planning_instant.value()));
   members.emplace_back("stages", JsonValue::make_uint(static_cast<std::uint64_t>(plan.stages.size())));
   members.emplace_back("steps", JsonValue::make_uint(static_cast<std::uint64_t>(plan.steps.size())));
   members.emplace_back("verifiedPermutations", JsonValue::make_uint(plan.verified_permutations));

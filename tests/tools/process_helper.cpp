@@ -48,19 +48,6 @@ int plan_and_write(const std::string& request_path, const std::string& artifact_
   return 0;
 }
 
-std::vector<std::byte> read_all(const std::string& path) {
-  std::ifstream stream(path, std::ios::binary);
-  std::vector<std::byte> bytes;
-  char buffer[4096];
-  while (stream.read(buffer, sizeof(buffer)) || stream.gcount() > 0) {
-    const std::streamsize count = stream.gcount();
-    for (std::streamsize i = 0; i < count; ++i) {
-      bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(buffer[i])));
-    }
-  }
-  return bytes;
-}
-
 void write_all(const std::string& path, const std::vector<std::byte>& bytes) {
   std::ofstream stream(path, std::ios::binary | std::ios::trunc);
   stream.write(reinterpret_cast<const char*>(bytes.data()),

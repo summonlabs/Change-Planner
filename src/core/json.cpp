@@ -399,7 +399,34 @@ class Parser {
   Status status_{};
 };
 
+// The reader refuses invalid UTF-8, so the writer must not produce it: every byte
+// that belongs to no valid sequence is written as U+FFFD.
+std::string replace_invalid_utf8(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  std::size_t index = 0;
+  while (index < text.size()) {
+    std::size_t length = 1;
+    while (length <= 4 && !is_valid_utf8(text.substr(index, length))) {
+      ++length;
+    }
+    if (length > 4) {
+      out += "\xEF\xBF\xBD";
+      ++index;
+    } else {
+      out.append(text.substr(index, length));
+      index += length;
+    }
+  }
+  return out;
+}
+
 void escape_string(std::string_view text, std::string& out) {
+  if (!is_valid_utf8(text)) {
+    const std::string replaced = replace_invalid_utf8(text);
+    escape_string(replaced, out);
+    return;
+  }
   out.push_back('"');
   for (const char character : text) {
     const auto byte = static_cast<unsigned char>(character);
@@ -627,6 +654,8 @@ bool JsonValue::as_bool(bool fallback) const noexcept {
   return kind_ == JsonKind::boolean ? boolean_ : fallback;
 }
 
+// As a double the largest integer rounds up to 2^63 (2^64 for the unsigned one),
+// the first value that no longer fits: the upper bound is exclusive.
 std::int64_t JsonValue::as_int64(std::int64_t fallback) const noexcept {
   switch (kind_) {
     case JsonKind::integer_signed:
@@ -638,7 +667,7 @@ std::int64_t JsonValue::as_int64(std::int64_t fallback) const noexcept {
     case JsonKind::real:
       return std::isfinite(real_) &&
                      real_ >= static_cast<double>(std::numeric_limits<std::int64_t>::min()) &&
-                     real_ <= static_cast<double>(std::numeric_limits<std::int64_t>::max())
+                     real_ < static_cast<double>(std::numeric_limits<std::int64_t>::max())
                  ? static_cast<std::int64_t>(real_)
                  : fallback;
     default:
@@ -654,7 +683,7 @@ std::uint64_t JsonValue::as_uint64(std::uint64_t fallback) const noexcept {
       return unsigned_integer_;
     case JsonKind::real:
       return std::isfinite(real_) && real_ >= 0.0 &&
-                     real_ <= static_cast<double>(std::numeric_limits<std::uint64_t>::max())
+                     real_ < static_cast<double>(std::numeric_limits<std::uint64_t>::max())
                  ? static_cast<std::uint64_t>(real_)
                  : fallback;
     default:

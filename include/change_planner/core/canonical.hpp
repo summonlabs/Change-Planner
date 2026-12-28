@@ -230,6 +230,15 @@ T decode_value(CanonicalDecoder& in) {
   return Codec<T>::decode(in);
 }
 
+// How many elements are worth reserving for a declared count: never more memory
+// than the payload still holds, whatever the count claims. The vector grows with
+// the elements that really arrive.
+template <class T>
+std::size_t reservable_elements(const CanonicalDecoder& in, std::uint32_t count) {
+  const std::size_t covered = in.remaining() / sizeof(T) + 1;
+  return count < covered ? static_cast<std::size_t>(count) : covered;
+}
+
 // Sequence encoders for domain types: the element codec is supplied explicitly
 // so that no implicit overload resolution decides how an entity is written.
 template <class T, class EncodeFn>
@@ -248,7 +257,7 @@ std::vector<T> decode_list(CanonicalDecoder& in, std::size_t minimum_bytes_per_e
   if (!in.ok()) {
     return values;
   }
-  values.reserve(count);
+  values.reserve(reservable_elements<T>(in, count));
   for (std::uint32_t i = 0; i < count; ++i) {
     values.push_back(decode_one(in));
     if (!in.ok()) {
@@ -273,7 +282,7 @@ std::vector<T> decode_sequence(CanonicalDecoder& in, std::size_t minimum_bytes_p
   if (!in.ok()) {
     return values;
   }
-  values.reserve(count);
+  values.reserve(reservable_elements<T>(in, count));
   for (std::uint32_t i = 0; i < count; ++i) {
     values.push_back(Codec<T>::decode(in));
     if (!in.ok()) {

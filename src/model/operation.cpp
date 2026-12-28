@@ -215,23 +215,6 @@ EntityRef EntityRef::of(const DeviceId& device, const ConfigKey& key) {
 
 namespace {
 
-Result<std::pair<DeviceId, ConfigKey>> split_config_identity(const std::string& identity) {
-  const std::size_t separator = identity.find('|');
-  if (separator == std::string::npos || identity.find('|', separator + 1) != std::string::npos) {
-    return Status::error(ErrorCode::malformed_input,
-                         "config reference is not in 'device|key' form: " + identity);
-  }
-  const auto device = DeviceId::parse(identity.substr(0, separator));
-  if (!device.ok()) {
-    return device.status();
-  }
-  const auto key = ConfigKey::parse(identity.substr(separator + 1));
-  if (!key.ok()) {
-    return key.status();
-  }
-  return std::make_pair(device.value(), key.value());
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -417,10 +400,10 @@ std::vector<DeviceId> Operation::capability_subjects(const CurrentStateSnapshot&
       push(device);
       break;
     case OperationKind::link_add:
-    case OperationKind::link_set_capacity:
       push(link_spec.endpoint_a);
       push(link_spec.endpoint_b);
       break;
+    case OperationKind::link_set_capacity:
     case OperationKind::link_remove: {
       push(link_spec.endpoint_a);
       push(link_spec.endpoint_b);
@@ -431,10 +414,10 @@ std::vector<DeviceId> Operation::capability_subjects(const CurrentStateSnapshot&
       break;
     }
     case OperationKind::route_add:
-    case OperationKind::route_set_path:
       push(route_spec.source);
       push(route_spec.sink);
       break;
+    case OperationKind::route_set_path:
     case OperationKind::route_remove:
     case OperationKind::route_set_state: {
       push(route_spec.source);
@@ -563,6 +546,9 @@ std::string Operation::to_string() const {
   }
   switch (kind) {
     case OperationKind::device_add:
+      out += " capacity=" + std::to_string(device_spec.termination_capacity.value());
+      out += " domain=" + device_spec.domain.str();
+      break;
     case OperationKind::device_set_capacity:
       out += " capacity=" + std::to_string(capacity.value());
       out += " domain=" + device_spec.domain.str();
@@ -573,7 +559,9 @@ std::string Operation::to_string() const {
     case OperationKind::link_add:
     case OperationKind::link_set_capacity:
       out += " " + link_spec.endpoint_a.str() + "--" + link_spec.endpoint_b.str();
-      out += " capacity=" + std::to_string(link_spec.capacity.value());
+      out += " capacity=" + std::to_string((kind == OperationKind::link_add ? link_spec.capacity
+                                                                            : capacity)
+                                               .value());
       break;
     case OperationKind::route_add:
     case OperationKind::route_set_path: {

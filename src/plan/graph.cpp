@@ -1,7 +1,7 @@
 #include "change_planner/plan/graph.hpp"
 
 #include <algorithm>
-#include <map>
+#include <limits>
 #include <set>
 
 #include "change_planner/core/checked.hpp"
@@ -156,54 +156,61 @@ Operation make_config(const DesiredConfig& desired) {
   return operation;
 }
 
-bool device_declared(const TargetIntent& target, const DeviceId& id) {
-  for (const DesiredDevice& desired : target.devices) {
-    if (desired.id == id && desired.action == DesiredAction::ensure) {
-      return true;
-    }
-  }
-  return false;
+// The device leaves the fabric, whichever way the target says it.
+bool device_unwanted(const DesiredDevice& desired) {
+  return desired.action == DesiredAction::remove || desired.spec.state == EntityState::removed ||
+         desired.spec.state == EntityState::absent;
 }
 
-bool link_declared(const TargetIntent& target, const LinkId& id) {
-  for (const DesiredLink& desired : target.links) {
-    if (desired.id == id && desired.action == DesiredAction::ensure) {
-      return true;
+// What the target declares about an entity: nothing, that it stays, or that it
+// goes. An entity the target removes cannot carry anything the target adds.
+template <class Entries, class Id>
+const DesiredAction* declared_action(const Entries& entries, const Id& id) {
+  for (const auto& desired : entries) {
+    if (desired.id == id) {
+      return &desired.action;
     }
   }
-  return false;
-}
-
-bool route_declared(const TargetIntent& target, const RouteId& id) {
-  for (const DesiredRoute& desired : target.routes) {
-    if (desired.id == id && desired.action == DesiredAction::ensure) {
-      return true;
-    }
-  }
-  return false;
+  return nullptr;
 }
 
 bool has_device(const CurrentStateSnapshot& state, const TargetIntent& target, const DeviceId& id) {
-  const Device* device = state.find_device(id);
-  if (device != nullptr && device->spec.state != EntityState::removed) {
-    return true;
+  for (const DesiredDevice& desired : target.devices) {
+    if (desired.id == id) {
+      return !device_unwanted(desired);
+    }
   }
-  return device_declared(target, id);
+  const Device* device = state.find_device(id);
+  return device != nullptr && device->spec.state != EntityState::removed;
 }
 
 bool has_link(const CurrentStateSnapshot& state, const TargetIntent& target, const LinkId& id) {
-  const Link* link = state.find_link(id);
-  if (link != nullptr && link->state != EntityState::removed) {
-    return true;
+  if (const DesiredAction* action = declared_action(target.links, id)) {
+    return *action == DesiredAction::ensure;
   }
-  return link_declared(target, id);
+  const Link* link = state.find_link(id);
+  return link != nullptr && link->state != EntityState::removed;
 }
 
 bool has_route(const CurrentStateSnapshot& state, const TargetIntent& target, const RouteId& id) {
-  if (state.find_route(id) != nullptr) {
-    return true;
+  if (const DesiredAction* action = declared_action(target.routes, id)) {
+    return *action == DesiredAction::ensure;
   }
-  return route_declared(target, id);
+  return state.find_route(id) != nullptr;
+}
+
+// A route the target removes is unbound with it, also where the target still
+// lists the binding.
+std::vector<RouteBinding> without_removed_routes(const TargetIntent& target,
+                                                 const std::vector<RouteBinding>& bindings) {
+  std::vector<RouteBinding> kept;
+  for (const RouteBinding& binding : bindings) {
+    const DesiredAction* action = declared_action(target.routes, binding.route);
+    if (action == nullptr || *action == DesiredAction::ensure) {
+      kept.push_back(binding);
+    }
+  }
+  return kept;
 }
 
 void append(std::vector<Operation>& operations, Operation operation) {
@@ -340,7 +347,10 @@ RiskScore derive_risk(const Operation& operation) {
       base = 80;
       break;
   }
-  return RiskScore(base + operation.risk.value());
+  // Saturates: a declared risk near the maximum must not wrap to a small one.
+  const std::uint32_t declared = operation.risk.value();
+  const std::uint32_t maximum = std::numeric_limits<std::uint32_t>::max();
+  return RiskScore(declared > maximum - base ? maximum : base + declared);
 }
 
 DurationNs derive_duration(const Operation& operation) {
@@ -385,7 +395,6 @@ DurationNs derive_duration(const Operation& operation) {
 
 Compensation derive_compensation(const CurrentStateSnapshot& state, const Operation& operation,
                                  const EvaluationContext& context) {
-  static_cast<void>(context);
   Compensation compensation;
   compensation.kind = CompensationKind::inverse;
   compensation.available = true;
@@ -397,26 +406,26 @@ Compensation derive_compensation(const CurrentStateSnapshot& state, const Operat
   compensation.inverse.policy = operation.policy;
   compensation.inverse.config_key = operation.config_key;
 
+  // No single operation undoes the step: say so instead of naming one that the
+  // model would refuse.
+  auto manual = [&compensation](const char* note) {
+    compensation.available = false;
+    compensation.kind = CompensationKind::manual;
+    compensation.note_code = note;
+  };
   switch (operation.kind) {
     case OperationKind::device_add:
+      if (drain_before_maintenance(context) &&
+          operation.device_spec.state == EntityState::present) {
+        manual("the added device must be drained before it can be removed");
+        break;
+      }
       compensation.inverse.kind = OperationKind::device_remove;
       compensation.note_code = "remove the added device";
       break;
-    case OperationKind::device_remove: {
-      const Device* device = state.find_device(operation.device);
-      if (device == nullptr) {
-        compensation.available = false;
-        compensation.kind = CompensationKind::manual;
-        compensation.note_code = "device state unknown; re-add requires operator input";
-        break;
-      }
-      compensation.inverse.kind = OperationKind::device_add;
-      compensation.inverse.device_spec = device->spec;
-      compensation.inverse.exclusions = device->exclusions;
-      compensation.inverse.maintenance_windows = device->maintenance_windows;
-      compensation.note_code = "re-add the removed device";
+    case OperationKind::device_remove:
+      manual("a removed device keeps its identity; bringing it back needs a new one");
       break;
-    }
     case OperationKind::device_set_capacity: {
       const Device* device = state.find_device(operation.device);
       if (device == nullptr) {
@@ -441,6 +450,11 @@ Compensation derive_compensation(const CurrentStateSnapshot& state, const Operat
         compensation.note_code = "previous device state unknown";
         break;
       }
+      if (device->spec.state == EntityState::in_maintenance && drain_before_maintenance(context) &&
+          operation.kind == OperationKind::exit_maintenance) {
+        manual("the device must be drained before it can enter maintenance again");
+        break;
+      }
       compensation.inverse.kind = OperationKind::device_set_state;
       compensation.inverse.entity_state = device->spec.state;
       compensation.note_code = "restore the previous device state";
@@ -463,19 +477,9 @@ Compensation derive_compensation(const CurrentStateSnapshot& state, const Operat
       compensation.inverse.kind = OperationKind::link_remove;
       compensation.note_code = "remove the added link";
       break;
-    case OperationKind::link_remove: {
-      const Link* link = state.find_link(operation.link);
-      if (link == nullptr) {
-        compensation.available = false;
-        compensation.kind = CompensationKind::manual;
-        compensation.note_code = "previous link configuration unknown";
-        break;
-      }
-      compensation.inverse.kind = OperationKind::link_add;
-      compensation.inverse.link_spec = link->spec;
-      compensation.note_code = "re-add the removed link";
+    case OperationKind::link_remove:
+      manual("a removed link keeps its identity; bringing it back needs a new one");
       break;
-    }
     case OperationKind::link_set_capacity: {
       const Link* link = state.find_link(operation.link);
       if (link == nullptr) {
@@ -516,7 +520,6 @@ Compensation derive_compensation(const CurrentStateSnapshot& state, const Operat
         compensation.note_code = "previous route configuration unknown";
         break;
       }
-      compensation.inverse.kind = OperationKind::route_set_path;
       compensation.inverse.route_spec = route->spec;
       compensation.inverse.route_state = route->state;
       compensation.note_code = "restore the previous route configuration";
@@ -550,9 +553,12 @@ Compensation derive_compensation(const CurrentStateSnapshot& state, const Operat
         compensation.note_code = "previous workload state unknown";
         break;
       }
-      compensation.inverse.bindings = workload->bindings;
-      compensation.inverse.requirements = workload->requirements;
-      compensation.inverse.contract_code = workload->contract_code;
+      if (operation.kind == OperationKind::workload_set_bindings) {
+        compensation.inverse.bindings = workload->bindings;
+      } else {
+        compensation.inverse.requirements = workload->requirements;
+        compensation.inverse.contract_code = workload->contract_code;
+      }
       compensation.note_code = "restore the previous workload configuration";
       break;
     }
@@ -620,7 +626,7 @@ Result<DerivedOperations> derive_operations(const CurrentStateSnapshot& state,
   for (const DesiredDevice& desired : target.devices) {
     const Device* current = state.find_device(desired.id);
     const bool exists = current != nullptr && current->spec.state != EntityState::removed;
-    if (desired.action == DesiredAction::remove) {
+    if (device_unwanted(desired)) {
       if (!exists) {
         result.notes.push_back("device '" + desired.id.str() + "' already absent");
         continue;
@@ -697,12 +703,7 @@ Result<DerivedOperations> derive_operations(const CurrentStateSnapshot& state,
           break;
         case EntityState::removed:
         case EntityState::absent:
-          if (drain_before_maintenance(context) && current->spec.state == EntityState::present) {
-            append(result.operations,
-                   make_device_operation(OperationKind::drain_resource, desired.id));
-          }
-          append(result.operations, make_device_operation(OperationKind::device_remove, desired.id));
-          break;
+          break;  // handled above: the device is wanted out of the fabric
       }
     }
   }
@@ -766,20 +767,6 @@ Result<DerivedOperations> derive_operations(const CurrentStateSnapshot& state,
       if (current == nullptr) {
         result.notes.push_back("route '" + desired.id.str() + "' already absent");
         continue;
-      }
-      for (const Workload& workload : state.workloads) {
-        std::vector<RouteBinding> remaining;
-        bool bound = false;
-        for (const RouteBinding& binding : workload.bindings) {
-          if (binding.route == desired.id) {
-            bound = true;
-            continue;
-          }
-          remaining.push_back(binding);
-        }
-        if (bound) {
-          append(result.operations, make_workload_bindings(workload.id, std::move(remaining)));
-        }
       }
       Operation operation;
       operation.kind = OperationKind::route_remove;
@@ -854,12 +841,32 @@ Result<DerivedOperations> derive_operations(const CurrentStateSnapshot& state,
       append(result.operations, make_workload_add(desired));
       continue;
     }
-    if (!(current->bindings == desired.bindings)) {
-      append(result.operations, make_workload_bindings(desired.id, desired.bindings));
+    std::vector<RouteBinding> bindings = without_removed_routes(target, desired.bindings);
+    if (!(current->bindings == bindings)) {
+      for (const RouteBinding& binding : bindings) {
+        if (!has_route(state, target, binding.route)) {
+          return Status::error(ErrorCode::invalid_argument,
+                               "target workload '" + desired.id.str() + "' binds route '" +
+                                   binding.route.str() +
+                                   "' which is neither present nor created by the target intent");
+        }
+      }
+      append(result.operations, make_workload_bindings(desired.id, std::move(bindings)));
     }
     if (!(current->requirements == desired.requirements) ||
         current->contract_code != desired.contract_code) {
       append(result.operations, make_workload_requirements(desired));
+    }
+  }
+
+  // One change per workload, however many of its routes go.
+  for (const Workload& workload : state.workloads) {
+    if (declared_action(target.workloads, workload.id) != nullptr) {
+      continue;
+    }
+    std::vector<RouteBinding> bindings = without_removed_routes(target, workload.bindings);
+    if (!(workload.bindings == bindings)) {
+      append(result.operations, make_workload_bindings(workload.id, std::move(bindings)));
     }
   }
 
@@ -898,15 +905,16 @@ Result<DerivedOperations> derive_operations(const CurrentStateSnapshot& state,
       append(result.operations, std::move(operation));
       continue;
     }
+    if (current != nullptr && current->value_code == desired.value_code) {
+      continue;  // also on a removed device: its entries stay in the snapshot
+    }
     if (!has_device(state, target, desired.device)) {
       return Status::error(ErrorCode::invalid_argument,
                            "target config entry for key '" + desired.key.str() +
                                "' references device '" + desired.device.str() +
                                "' which is neither present nor created by the target intent");
     }
-    if (current == nullptr || current->value_code != desired.value_code) {
-      append(result.operations, make_config(desired));
-    }
+    append(result.operations, make_config(desired));
   }
 
   // Deterministic canonical order. Semantic ordering is imposed by dependency
@@ -972,9 +980,22 @@ Result<ConflictAnalysis> derive_dependencies(const CurrentStateSnapshot& state,
         return true;
       }
     }
-    if (first.kind == OperationKind::enter_maintenance &&
-        second.kind == OperationKind::exit_maintenance && first.device == second.device) {
-      return true;
+    if (!first.device.empty() && first.device == second.device) {
+      // Which of two opposite transitions comes first follows from where the
+      // device is now: out of service it has to come back before it can drain.
+      const Device* device = state.find_device(first.device);
+      const bool out_of_service = device != nullptr &&
+                                  (device->spec.state == EntityState::draining ||
+                                   device->spec.state == EntityState::in_maintenance);
+      if (first.kind == OperationKind::exit_maintenance &&
+          (second.kind == OperationKind::drain_resource ||
+           second.kind == OperationKind::enter_maintenance)) {
+        return out_of_service;
+      }
+      if (first.kind == OperationKind::enter_maintenance &&
+          second.kind == OperationKind::exit_maintenance) {
+        return !out_of_service;
+      }
     }
     if (first.kind == OperationKind::device_add) {
       if (!second.device.empty() && second.device == first.device) {
@@ -1019,26 +1040,18 @@ Result<ConflictAnalysis> derive_dependencies(const CurrentStateSnapshot& state,
       }
     }
     if ((first.kind == OperationKind::workload_set_bindings ||
-         first.kind == OperationKind::workload_set_requirements ||
          first.kind == OperationKind::workload_remove) &&
         second.kind == OperationKind::route_remove) {
-      if (first.kind == OperationKind::workload_remove) {
-        const Workload* workload = state.find_workload(first.workload);
-        if (workload != nullptr) {
-          for (const RouteBinding& binding : workload->bindings) {
-            if (binding.route == second.route) {
-              return true;
-            }
-          }
-        }
-        return false;
-      }
-      for (const RouteBinding& binding : first.bindings) {
-        if (binding.route == second.route) {
-          return false;  // still bound, so removal cannot proceed yet
-        }
-      }
-      return true;
+      const auto binds = [&second](const std::vector<RouteBinding>& bindings) {
+        return std::any_of(
+            bindings.begin(), bindings.end(),
+            [&second](const RouteBinding& binding) { return binding.route == second.route; });
+      };
+      // Only the step that releases the route has to come first; one that still
+      // binds it afterwards releases nothing.
+      const Workload* workload = state.find_workload(first.workload);
+      return workload != nullptr && binds(workload->bindings) &&
+             (first.kind == OperationKind::workload_remove || !binds(first.bindings));
     }
     if (first.kind == OperationKind::workload_add && second.kind == OperationKind::route_remove) {
       return false;
@@ -1046,15 +1059,51 @@ Result<ConflictAnalysis> derive_dependencies(const CurrentStateSnapshot& state,
     return false;
   };
 
+  // A conflict says that two steps must not run together, not which comes first.
+  // Its edge follows one order that respects every prerequisite - the canonical
+  // order wherever that is possible - so the graph cannot close a cycle.
+  std::vector<std::size_t> position(nodes.size(), 0);
+  {
+    std::vector<std::vector<std::size_t>> after(nodes.size());
+    std::vector<std::size_t> waiting(nodes.size(), 0);
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+      for (std::size_t j = 0; j < nodes.size(); ++j) {
+        if (i != j && is_prerequisite(*nodes[i].operation, *nodes[j].operation)) {
+          after[i].push_back(j);
+          ++waiting[j];
+        }
+      }
+    }
+    std::set<std::size_t> ready;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+      position[i] = nodes.size() + i;  // stays only for contradictory input
+      if (waiting[i] == 0) {
+        ready.insert(i);
+      }
+    }
+    for (std::size_t next = 0; !ready.empty(); ++next) {
+      const std::size_t current = *ready.begin();
+      ready.erase(ready.begin());
+      position[current] = next;
+      for (const std::size_t successor : after[current]) {
+        if (--waiting[successor] == 0) {
+          ready.insert(successor);
+        }
+      }
+    }
+  }
+
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     for (std::size_t j = i + 1; j < nodes.size(); ++j) {
       const Operation& first = *nodes[i].operation;
       const Operation& second = *nodes[j].operation;
       DependencyEdge edge;
-      edge.from = nodes[i].id;
-      edge.to = nodes[j].id;
+      edge.from = nodes[position[i] < position[j] ? i : j].id;
+      edge.to = nodes[position[i] < position[j] ? j : i].id;
 
       if (is_prerequisite(first, second)) {
+        edge.from = nodes[i].id;
+        edge.to = nodes[j].id;
         edge.reason = DependencyReason::structural_prerequisite;
         edge.detail_code = std::string(to_string(first.kind)) + "-before-" +
                            std::string(to_string(second.kind));

@@ -161,7 +161,9 @@ struct ValidityBinding {
   Digest evidence_digest;
   TopologySummary topology;
 
-  friend bool operator==(const ValidityBinding&, const ValidityBinding&) = default;
+  // Bindings written before the summary covered policies and config entries
+  // equal the same binding with them: the digests above cover the whole state.
+  friend bool operator==(const ValidityBinding& lhs, const ValidityBinding& rhs);
 
   void encode(CanonicalEncoder& out) const;
   static ValidityBinding decode(CanonicalDecoder& in);

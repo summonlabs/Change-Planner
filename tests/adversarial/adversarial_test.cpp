@@ -16,20 +16,6 @@ using namespace cplan_test;
 #define CPLAN_EXAMPLE_DATA_DIR "examples/data"
 #endif
 
-namespace {
-
-std::string request_path() {
-  return std::string(CPLAN_EXAMPLE_DATA_DIR) + "/ladder-request.json";
-}
-
-cplan::PlanRequest loaded_request() {
-  auto document = cplan::cli::read_json_file(request_path());
-  auto request = cplan::cli::parse_plan_request(document.value());
-  return request.value();
-}
-
-}  // namespace
-
 CPLAN_TEST(adversarial, request_documents_reject_malformed_shapes) {
   const std::string valid = R"({"planId":"p","state":{},"target":{},"constraints":{"items":[]},"evidence":{}})";
 

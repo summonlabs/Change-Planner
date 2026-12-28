@@ -81,6 +81,33 @@ Status impossible(const std::string& detail) {
   return Status::error(ErrorCode::unsafe_transition, detail);
 }
 
+// A removed entity stays in the snapshot so that its identity is not reused, but
+// nothing can be changed on it or built upon it any more.
+bool in_service_inventory(const Device* device) {
+  return device != nullptr && device->spec.state != EntityState::removed;
+}
+
+bool in_service_inventory(const Link* link) {
+  return link != nullptr && link->state != EntityState::removed;
+}
+
+// True when the path is connected and none of its links and devices is removed.
+bool path_exists(const CurrentStateSnapshot& state, const Route& route) {
+  if (!route_is_walkable(state, route)) {
+    return false;
+  }
+  return std::all_of(route.spec.path.begin(), route.spec.path.end(), [&state](const LinkId& id) {
+    const Link* link = state.find_link(id);
+    return in_service_inventory(link) &&
+           in_service_inventory(state.find_device(link->spec.endpoint_a)) &&
+           in_service_inventory(state.find_device(link->spec.endpoint_b));
+  });
+}
+
+bool enforced(const EvaluationContext& context, ConstraintKind kind) {
+  return context.constraints == nullptr || context.constraints->enforced(kind);
+}
+
 }  // namespace
 
 Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
@@ -156,13 +183,26 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       if (device == nullptr) {
         return not_found("device", operation.device.str());
       }
+      if (device->spec.state == EntityState::removed) {
+        return conflict("device", operation.device.str(), "is removed");
+      }
+      // The operation carries the reserved floor together with the capacity.
+      if (operation.capacity.value() < operation.device_spec.termination_reserved.value()) {
+        return Status::error(ErrorCode::capacity_exceeded,
+                             "device '" + operation.device.str() +
+                                 "' capacity would fall below its reserved capacity");
+      }
       device->spec.termination_capacity = operation.capacity;
+      device->spec.termination_reserved = operation.device_spec.termination_reserved;
       break;
     }
     case OperationKind::device_set_state: {
       Device* device = mutable_device(next, operation.device);
       if (device == nullptr) {
         return not_found("device", operation.device.str());
+      }
+      if (device->spec.state == EntityState::removed) {
+        return conflict("device", operation.device.str(), "is removed");
       }
       const EntityState target = operation.entity_state;
       if (target == EntityState::removed || target == EntityState::absent) {
@@ -182,6 +222,9 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       if (device == nullptr) {
         return not_found("device", operation.device.str());
       }
+      if (device->spec.state == EntityState::removed) {
+        return conflict("device", operation.device.str(), "is removed");
+      }
       device->exclusions = operation.exclusions;
       device->maintenance_windows = operation.maintenance_windows;
       break;
@@ -190,10 +233,10 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       if (next.find_link(operation.link) != nullptr) {
         return conflict("link", operation.link.str(), "already exists in the snapshot");
       }
-      if (next.find_device(operation.link_spec.endpoint_a) == nullptr) {
+      if (!in_service_inventory(next.find_device(operation.link_spec.endpoint_a))) {
         return not_found("device", operation.link_spec.endpoint_a.str());
       }
-      if (next.find_device(operation.link_spec.endpoint_b) == nullptr) {
+      if (!in_service_inventory(next.find_device(operation.link_spec.endpoint_b))) {
         return not_found("device", operation.link_spec.endpoint_b.str());
       }
       if (operation.link_spec.endpoint_a == operation.link_spec.endpoint_b) {
@@ -222,12 +265,21 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       if (link == nullptr) {
         return not_found("link", operation.link.str());
       }
-      if (operation.capacity.value() < link->spec.reserved.value()) {
+      if (link->state == EntityState::removed) {
+        return conflict("link", operation.link.str(), "is removed");
+      }
+      // An operation that describes the link carries its reserved floor as well; one
+      // that only names it leaves the floor as it is.
+      const CapacityUnits reserved = operation.link_spec.endpoint_a.empty()
+                                         ? link->spec.reserved
+                                         : operation.link_spec.reserved;
+      if (operation.capacity.value() < reserved.value()) {
         return Status::error(ErrorCode::capacity_exceeded,
                              "link '" + operation.link.str() +
                                  "' capacity would fall below its reserved capacity");
       }
       link->spec.capacity = operation.capacity;
+      link->spec.reserved = reserved;
       break;
     }
     case OperationKind::route_add: {
@@ -237,14 +289,14 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       if (operation.route_spec.path.empty()) {
         return impossible("route '" + operation.route.str() + "' has an empty path");
       }
-      if (next.find_device(operation.route_spec.source) == nullptr) {
+      if (!in_service_inventory(next.find_device(operation.route_spec.source))) {
         return not_found("device", operation.route_spec.source.str());
       }
-      if (next.find_device(operation.route_spec.sink) == nullptr) {
+      if (!in_service_inventory(next.find_device(operation.route_spec.sink))) {
         return not_found("device", operation.route_spec.sink.str());
       }
       for (const LinkId& link_id : operation.route_spec.path) {
-        if (next.find_link(link_id) == nullptr) {
+        if (!in_service_inventory(next.find_link(link_id))) {
           return not_found("link", link_id.str());
         }
       }
@@ -252,7 +304,7 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       route.id = operation.route;
       route.spec = operation.route_spec;
       route.state = operation.route_state;
-      if (!route_is_walkable(next, route)) {
+      if (!path_exists(next, route)) {
         return impossible("route '" + operation.route.str() +
                           "' path is not connected from source to sink");
       }
@@ -285,7 +337,7 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
         return not_found("route", operation.route.str());
       }
       for (const LinkId& link_id : operation.route_spec.path) {
-        if (next.find_link(link_id) == nullptr) {
+        if (!in_service_inventory(next.find_link(link_id))) {
           return not_found("link", link_id.str());
         }
       }
@@ -296,7 +348,7 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       if (candidate.spec.path.empty()) {
         return impossible("route '" + operation.route.str() + "' has an empty path");
       }
-      if (!route_is_walkable(next, candidate)) {
+      if (!path_exists(next, candidate)) {
         return impossible("route '" + operation.route.str() +
                           "' path is not connected from source to sink");
       }
@@ -308,7 +360,7 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       if (route == nullptr) {
         return not_found("route", operation.route.str());
       }
-      if (operation.route_state == RouteState::active && !route_is_walkable(next, *route)) {
+      if (operation.route_state == RouteState::active && !path_exists(next, *route)) {
         return impossible("route '" + operation.route.str() +
                           "' cannot be activated because its path is not connected");
       }
@@ -397,7 +449,7 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
       break;
     }
     case OperationKind::config_set: {
-      if (next.find_device(operation.device) == nullptr) {
+      if (!in_service_inventory(next.find_device(operation.device))) {
         return not_found("device", operation.device.str());
       }
       ConfigEntry* existing = mutable_config(next, operation.device, operation.config_key);
@@ -498,7 +550,6 @@ Result<AppliedOperation> apply_operation(const CurrentStateSnapshot& state,
 std::vector<Condition> derive_preconditions(const CurrentStateSnapshot& state,
                                             const Operation& operation,
                                             const EvaluationContext& context) {
-  static_cast<void>(context);
   std::vector<Condition> conditions;
   auto add = [&conditions](ConditionKind kind, EntityRef subject, std::string parameter,
                            std::uint64_t quantity) {
@@ -508,6 +559,13 @@ std::vector<Condition> derive_preconditions(const CurrentStateSnapshot& state,
     condition.parameter = std::move(parameter);
     condition.quantity = quantity;
     conditions.push_back(std::move(condition));
+  };
+
+  // A disabled obligation is no part of the proof, so no step asks for it.
+  auto add_exclusion_free = [&add, &context](const DeviceId& device) {
+    if (enforced(context, ConstraintKind::maintenance_exclusion)) {
+      add(ConditionKind::exclusion_inactive, EntityRef::of(device), "", 0);
+    }
   };
 
   switch (operation.kind) {
@@ -527,12 +585,14 @@ std::vector<Condition> derive_preconditions(const CurrentStateSnapshot& state,
         add(ConditionKind::entity_state_is, EntityRef::of(operation.device),
             to_string(device->spec.state), 0);
       }
-      add(ConditionKind::exclusion_inactive, EntityRef::of(operation.device), "", 0);
-      if (operation.requires_maintenance_window()) {
+      add_exclusion_free(operation.device);
+      if (operation.requires_maintenance_window() &&
+          enforced(context, ConstraintKind::maintenance_window)) {
         add(ConditionKind::maintenance_window_open, EntityRef::of(operation.device), "", 0);
       }
-      if (operation.kind == OperationKind::enter_maintenance ||
-          operation.kind == OperationKind::device_remove) {
+      if ((operation.kind == OperationKind::enter_maintenance ||
+           operation.kind == OperationKind::device_remove) &&
+          enforced(context, ConstraintKind::drain_before_maintenance)) {
         add(ConditionKind::device_drained, EntityRef::of(operation.device), "", 0);
       }
       break;
@@ -549,8 +609,8 @@ std::vector<Condition> derive_preconditions(const CurrentStateSnapshot& state,
       const LinkSpec& spec = link != nullptr ? link->spec : operation.link_spec;
       add(ConditionKind::entity_present, EntityRef::of(spec.endpoint_a), "", 0);
       add(ConditionKind::entity_present, EntityRef::of(spec.endpoint_b), "", 0);
-      add(ConditionKind::exclusion_inactive, EntityRef::of(spec.endpoint_a), "", 0);
-      add(ConditionKind::exclusion_inactive, EntityRef::of(spec.endpoint_b), "", 0);
+      add_exclusion_free(spec.endpoint_a);
+      add_exclusion_free(spec.endpoint_b);
       break;
     }
     case OperationKind::route_add:
@@ -560,7 +620,8 @@ std::vector<Condition> derive_preconditions(const CurrentStateSnapshot& state,
       for (const LinkId& link_id : operation.route_spec.path) {
         add(ConditionKind::entity_present, EntityRef::of(link_id), "", 0);
       }
-      add(ConditionKind::route_walkable, EntityRef::of(operation.route), "", 0);
+      // The path itself is proven when the route is added and by the postcondition: a
+      // condition can only name a route that is already there.
       break;
     case OperationKind::route_remove:
     case OperationKind::route_set_state:
@@ -575,7 +636,6 @@ std::vector<Condition> derive_preconditions(const CurrentStateSnapshot& state,
         for (const LinkId& link_id : operation.route_spec.path) {
           add(ConditionKind::entity_present, EntityRef::of(link_id), "", 0);
         }
-        add(ConditionKind::route_walkable, EntityRef::of(operation.route), "", 0);
       }
       break;
     }
@@ -622,7 +682,7 @@ std::vector<Condition> derive_preconditions(const CurrentStateSnapshot& state,
     case OperationKind::config_set:
     case OperationKind::config_clear:
       add(ConditionKind::entity_present, EntityRef::of(operation.device), "", 0);
-      add(ConditionKind::exclusion_inactive, EntityRef::of(operation.device), "", 0);
+      add_exclusion_free(operation.device);
       break;
   }
 
@@ -835,17 +895,11 @@ Result<bool> evaluate_condition(const CurrentStateSnapshot& state, const Conditi
       const auto id = RouteId::parse(condition.subject.identity);
       if (!id.ok()) return id.status();
       const Route* route = state.find_route(id.value());
-      if (route == nullptr) return false;
-      if (!route_is_walkable(state, *route)) return false;
-      for (const LinkId& link_id : route->spec.path) {
-        const Link* link = state.find_link(link_id);
-        if (link == nullptr || link->state != EntityState::present) return false;
-      }
-      const Device* source = state.find_device(route->spec.source);
-      const Device* sink = state.find_device(route->spec.sink);
-      return source != nullptr && sink != nullptr &&
-             source->spec.state != EntityState::removed &&
-             sink->spec.state != EntityState::removed;
+      if (route == nullptr || !path_exists(state, *route)) return false;
+      return std::all_of(route->spec.path.begin(), route->spec.path.end(),
+                         [&state](const LinkId& link_id) {
+                           return state.find_link(link_id)->state == EntityState::present;
+                         });
     }
     case ConditionKind::route_state_is: {
       const auto id = RouteId::parse(condition.subject.identity);

@@ -1,6 +1,7 @@
 #include "change_planner/plan/invalidate.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <set>
 
 #include "change_planner/core/checked.hpp"
@@ -48,17 +49,38 @@ Result<InvalidationDimension> parse_invalidation_dimension(std::string_view toke
 
 namespace {
 
+// Relative movement in permille, rounded up: a movement beyond a tolerance must
+// never read as one within it.
 Permille permille_change(std::uint64_t previous, std::uint64_t current) {
+  constexpr std::uint32_t kCeiling = 1000000;
+  if (previous == current) {
+    return Permille(0);
+  }
   if (previous == 0) {
-    return Permille(current == 0 ? 0u : 1000u);
+    return Permille(kCeiling);
   }
   const std::uint64_t difference = previous > current ? previous - current : current - previous;
-  const auto scaled = checked_mul_u64(difference, 1000);
-  if (!scaled.ok()) {
-    return Permille(1000);
+  const std::uint64_t whole = difference / previous;
+  if (whole >= kCeiling / 1000) {
+    return Permille(kCeiling);
   }
-  const std::uint64_t ratio = scaled.value() / previous;
-  return Permille(static_cast<std::uint32_t>(std::min<std::uint64_t>(ratio, 1000000)));
+  const std::uint64_t rest = difference % previous;
+  const auto scaled = checked_mul_u64(rest, 1000);
+  const std::uint64_t fraction =
+      scaled.ok() ? scaled.value() / previous + (scaled.value() % previous != 0 ? 1 : 0)
+                  : std::min<std::uint64_t>(rest / (previous / 1000) + 1, 1000);
+  return Permille(static_cast<std::uint32_t>(whole * 1000 + fraction));
+}
+
+// Capabilities a device can be relied on for now: declared and, where evidence
+// is an obligation, observed.
+CapabilitySet supported_capabilities(const InvalidationContext& context, const Device& device) {
+  if (!context.constraints.enforced(ConstraintKind::capability_evidence)) {
+    return device.spec.capabilities;
+  }
+  const CapabilityEvidence* evidence = context.evidence.find(device.id);
+  return evidence == nullptr ? CapabilitySet()
+                             : device.spec.capabilities.intersect(evidence->capabilities);
 }
 
 bool exempt(const ChangeTolerance& tolerance, const EntityRef& reference) {
@@ -71,7 +93,9 @@ bool exempt(const ChangeTolerance& tolerance, const EntityRef& reference) {
 
 }  // namespace
 
-TopologySummary summarize(const CurrentStateSnapshot& state) {
+TopologySummary summarize(const CurrentStateSnapshot& snapshot) {
+  CurrentStateSnapshot state = snapshot;
+  state.canonicalize();
   TopologySummary summary;
   std::uint64_t device_capacity = 0;
   std::uint64_t link_capacity = 0;
@@ -118,6 +142,22 @@ TopologySummary summarize(const CurrentStateSnapshot& state) {
       const auto total = checked_add_u64(demand, binding.demand.value());
       demand = total.ok() ? total.value() : std::numeric_limits<std::uint64_t>::max();
     }
+  }
+  for (const PolicyObject& policy : state.policies) {
+    EntityFingerprint fingerprint;
+    fingerprint.reference = EntityRef::of(policy.id);
+    CanonicalEncoder encoder;
+    encode_policy_object(encoder, policy);
+    fingerprint.content = encoder.digest();
+    summary.entities.push_back(fingerprint);
+  }
+  for (const ConfigEntry& entry : state.configs) {
+    EntityFingerprint fingerprint;
+    fingerprint.reference = EntityRef::of(entry.device, entry.key);
+    CanonicalEncoder encoder;
+    encode_config_entry(encoder, entry);
+    fingerprint.content = encoder.digest();
+    summary.entities.push_back(fingerprint);
   }
   std::sort(summary.entities.begin(), summary.entities.end());
   summary.total_device_capacity = device_capacity;
@@ -187,6 +227,17 @@ InvalidationDecision evaluate_validity(const Plan& plan, const InvalidationConte
     decision.evidence.push_back(EntityRef::global());
     return decision;
   }
+  if (!(context.evidence.boot_incarnation == context.state.boot_incarnation)) {
+    decision.valid = false;
+    decision.dimension = InvalidationDimension::incarnation;
+    decision.detail_code = "evidence-incarnation-stale";
+    decision.message = "capability evidence belongs to boot incarnation " +
+                       std::to_string(context.evidence.boot_incarnation.value()) +
+                       " but the current incarnation is " +
+                       std::to_string(context.state.boot_incarnation.value());
+    decision.evidence.push_back(EntityRef::global());
+    return decision;
+  }
   if (!(binding.epoch == context.state.epoch)) {
     decision.valid = false;
     decision.dimension = InvalidationDimension::epoch;
@@ -197,17 +248,6 @@ InvalidationDecision evaluate_validity(const Plan& plan, const InvalidationConte
     decision.evidence.push_back(EntityRef::global());
     return decision;
   }
-  if (!(binding.constraint_digest == context.constraints.digest())) {
-    decision.valid = false;
-    decision.dimension = InvalidationDimension::constraint_policy;
-    decision.detail_code = "governing-policy-changed";
-    decision.message =
-        "the governing safety constraints changed since the plan was computed; no tolerance "
-        "applies to policy changes";
-    decision.evidence.push_back(EntityRef::global());
-    return decision;
-  }
-
   // Capability drift.
   if (context.evidence.capability_version.value() > binding.capability_version.value() &&
       !context.constraints.tolerance.allow_capability_growth) {
@@ -232,18 +272,91 @@ InvalidationDecision evaluate_validity(const Plan& plan, const InvalidationConte
     return decision;
   }
 
+  // A capability a step needs can disappear without a new capability version.
+  for (const Step& step : plan.steps) {
+    const ChangeCapability required = step.operation.required_capability();
+    if (required == ChangeCapability::none) {
+      continue;
+    }
+    for (const DeviceId& subject : step.operation.capability_subjects(context.state)) {
+      const Device* device = context.state.find_device(subject);
+      if (device == nullptr || supported_capabilities(context, *device).has(required)) {
+        continue;
+      }
+      decision.valid = false;
+      decision.dimension = InvalidationDimension::capability;
+      decision.detail_code = "step-capability-missing";
+      decision.message = "device '" + subject.str() + "' no longer supports capability '" +
+                         std::string(cplan::to_string(required)) + "' required by step '" +
+                         step.id.str() + "'";
+      decision.evidence.push_back(EntityRef::of(subject));
+      return decision;
+    }
+  }
+
+  if (!(binding.constraint_digest == context.constraints.digest())) {
+    decision.valid = false;
+    decision.dimension = InvalidationDimension::constraint_policy;
+    decision.detail_code = "governing-policy-changed";
+    decision.message =
+        "the governing safety constraints changed since the plan was computed; no tolerance "
+        "applies to policy changes";
+    decision.evidence.push_back(EntityRef::global());
+    return decision;
+  }
+
   // Topology drift.
-  const TopologySummary current = summarize(context.state);
+  if (context.state.topology_generation < binding.topology_generation) {
+    decision.valid = false;
+    decision.dimension = InvalidationDimension::topology;
+    decision.detail_code = "topology-generation-regressed";
+    decision.message = "the supplied state has topology generation " +
+                       std::to_string(context.state.topology_generation.value()) +
+                       " which predates the plan topology generation " +
+                       std::to_string(binding.topology_generation.value());
+    decision.evidence.push_back(EntityRef::global());
+    return decision;
+  }
+  TopologySummary current = summarize(context.state);
+  if (binding.topology_digest == context.state.digest()) {
+    // Nothing moved. A plan of an earlier version may summarize fewer entities.
+    current = binding.topology;
+  }
   decision.topology_drift = permille_change(binding.topology.entities.size(),
                                             current.entities.size());
-  decision.capacity_drift =
+  const ChangeTolerance& tolerance = context.constraints.tolerance;
+  const Permille device_drift =
+      permille_change(binding.topology.total_device_capacity, current.total_device_capacity);
+  const Permille link_drift =
       permille_change(binding.topology.total_link_capacity, current.total_link_capacity);
-  decision.demand_drift =
+  const Permille demand_drift =
       permille_change(binding.topology.total_active_demand, current.total_active_demand);
+
+  // The content digest of an entity does not say what changed in it. A change is
+  // attributed to the capacity or demand tolerance only when that tolerance is
+  // declared, the total it bounds did move and the entity is in service; every
+  // other change is topology drift.
+  const auto quantity_change = [&](const EntityRef& reference) {
+    if (reference.kind == EntityKind::device) {
+      const Device* device = context.state.find_device(DeviceId::from_validated(reference.identity));
+      return tolerance.capacity_drift.value() != 0 && device_drift.value() != 0 &&
+             device != nullptr && device->spec.state == EntityState::present;
+    }
+    if (reference.kind == EntityKind::link) {
+      const Link* link = context.state.find_link(LinkId::from_validated(reference.identity));
+      return tolerance.capacity_drift.value() != 0 && link_drift.value() != 0 &&
+             link != nullptr && link->state == EntityState::present;
+    }
+    return reference.kind == EntityKind::workload && tolerance.demand_drift.value() != 0 &&
+           demand_drift.value() != 0;
+  };
 
   std::uint32_t added = 0;
   std::uint32_t removed = 0;
   std::uint32_t changed = 0;
+  std::uint32_t reshaped = 0;
+  // Totals that moved through exempt entities alone are exempt as well.
+  std::set<EntityKind> moved;
   for (const EntityFingerprint& entry : current.entities) {
     if (exempt(context.constraints.tolerance, entry.reference)) {
       continue;
@@ -251,9 +364,12 @@ InvalidationDecision evaluate_validity(const Plan& plan, const InvalidationConte
     const EntityFingerprint* previous = binding.topology.find(entry.reference);
     if (previous == nullptr) {
       ++added;
+      moved.insert(entry.reference.kind);
       decision.evidence.push_back(entry.reference);
     } else if (!(previous->content == entry.content)) {
       ++changed;
+      reshaped += quantity_change(entry.reference) ? 0u : 1u;
+      moved.insert(entry.reference.kind);
       decision.evidence.push_back(entry.reference);
     }
   }
@@ -263,14 +379,20 @@ InvalidationDecision evaluate_validity(const Plan& plan, const InvalidationConte
     }
     if (current.find(entry.reference) == nullptr) {
       ++removed;
+      moved.insert(entry.reference.kind);
       decision.evidence.push_back(entry.reference);
     }
   }
   decision.added_entities = added;
   decision.removed_entities = removed;
   decision.changed_entities = changed;
+  decision.capacity_drift = std::max(moved.count(EntityKind::device) != 0 ? device_drift : Permille(0),
+                                     moved.count(EntityKind::link) != 0 ? link_drift : Permille(0));
+  decision.demand_drift = moved.count(EntityKind::workload) != 0 ? demand_drift : Permille(0);
+  const std::uint64_t known = binding.topology.entities.size();
+  const Permille reshape_drift = permille_change(known, known + reshaped);
+  decision.topology_drift = std::max(decision.topology_drift, reshape_drift);
 
-  const ChangeTolerance& tolerance = context.constraints.tolerance;
   if (added > tolerance.max_added_entities) {
     decision.valid = false;
     decision.dimension = InvalidationDimension::topology;
@@ -309,14 +431,15 @@ InvalidationDecision evaluate_validity(const Plan& plan, const InvalidationConte
                        std::to_string(tolerance.demand_drift.value()) + " permille";
     return decision;
   }
-  if (changed > 0 && tolerance.capacity_drift.value() == 0 &&
-      tolerance.max_added_entities == 0 && tolerance.max_removed_entities == 0) {
+  if (reshape_drift.value() > tolerance.topology_drift.value()) {
     decision.valid = false;
     decision.dimension = InvalidationDimension::topology;
     decision.detail_code = "entities-changed-beyond-tolerance";
-    decision.message = std::to_string(changed) +
-                       " entities changed since the plan was computed and the declared tolerance "
-                       "permits no drift";
+    decision.message = std::to_string(reshaped) +
+                       " entities changed since the plan was computed, " +
+                       std::to_string(reshape_drift.value()) +
+                       " permille of its topology, which exceeds the declared tolerance of " +
+                       std::to_string(tolerance.topology_drift.value()) + " permille";
     return decision;
   }
 
@@ -343,7 +466,25 @@ InvalidationDecision evaluate_validity(const Plan& plan, const InvalidationConte
   }
 
   // Planning instant drift: a step bound to a maintenance or exclusion window
-  // that no longer contains the plan instant cannot be executed as planned.
+  // that no longer contains the plan instant cannot be executed as planned. An
+  // exclusion window forbids every change to its device, not maintenance alone.
+  if (context.constraints.enforced(ConstraintKind::maintenance_exclusion)) {
+    for (const Step& step : plan.steps) {
+      for (const DeviceId& subject : step.operation.capability_subjects(context.state)) {
+        const Device* device = context.state.find_device(subject);
+        if (device == nullptr || change_permitted_at(*device, context.planning_instant, nullptr)) {
+          continue;
+        }
+        decision.valid = false;
+        decision.dimension = InvalidationDimension::planning_instant;
+        decision.detail_code = "exclusion-window-now-covers-step";
+        decision.message = "device '" + device->id.str() +
+                           "' is now inside an exclusion window at the planning instant";
+        decision.evidence.push_back(EntityRef::of(device->id));
+        return decision;
+      }
+    }
+  }
   for (const Step& step : plan.steps) {
     if (step.windows.empty()) {
       continue;

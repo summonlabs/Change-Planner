@@ -85,6 +85,8 @@ namespace {
 // budget is exhausted the checker reports a violation instead of assuming the
 // diversity requirement is met: an unproven safety property is never certified.
 constexpr std::uint64_t kDiversitySearchBudget = 200000;
+// The search descends once for each path, so their number is part of the budget.
+constexpr std::size_t kDiversitySearchDepth = 1024;
 
 bool device_serviceable(const Device& device) {
   return device.spec.state == EntityState::present;
@@ -134,32 +136,42 @@ struct EligibleRoute {
   const RouteBinding* binding{nullptr};
 };
 
-std::vector<EligibleRoute> eligible_routes(const CurrentStateSnapshot& state,
+// Every active binding whose route is in service. Each of them carries its demand,
+// whether or not the workload may count on it.
+std::vector<EligibleRoute> carrying_routes(const CurrentStateSnapshot& state,
                                            const Workload& workload) {
-  std::vector<EligibleRoute> eligible;
+  std::vector<EligibleRoute> carrying;
   for (const RouteBinding& binding : workload.bindings) {
     if (!binding.active) {
       continue;
     }
     const Route* route = state.find_route(binding.route);
-    if (route == nullptr || !route_carries_traffic(state, *route)) {
-      continue;
+    if (route != nullptr && route_carries_traffic(state, *route)) {
+      carrying.push_back(EligibleRoute{route, &binding});
     }
-    bool forbidden = false;
-    for (const FailureDomainId& domain : route_domains(state, *route)) {
-      if (std::find(workload.requirements.forbidden_domains.begin(),
-                    workload.requirements.forbidden_domains.end(),
-                    domain) != workload.requirements.forbidden_domains.end()) {
-        forbidden = true;
-        break;
-      }
-    }
-    if (forbidden) {
-      continue;
-    }
-    eligible.push_back(EligibleRoute{route, &binding});
   }
+  return carrying;
+}
+
+// The routes a workload may count on: those in service that avoid its forbidden
+// failure domains.
+std::vector<EligibleRoute> eligible_routes(const CurrentStateSnapshot& state,
+                                           const Workload& workload) {
+  std::vector<EligibleRoute> eligible = carrying_routes(state, workload);
+  const std::vector<FailureDomainId>& forbidden = workload.requirements.forbidden_domains;
+  std::erase_if(eligible, [&state, &forbidden](const EligibleRoute& entry) {
+    const std::vector<FailureDomainId> domains = route_domains(state, *entry.route);
+    return std::any_of(domains.begin(), domains.end(), [&forbidden](const FailureDomainId& domain) {
+      return std::find(forbidden.begin(), forbidden.end(), domain) != forbidden.end();
+    });
+  });
   return eligible;
+}
+
+// value * (1000 - reduction) / 1000, rounded down, for every 64-bit value.
+std::uint64_t reduce_permille(std::uint64_t value, std::uint32_t reduction) {
+  const std::uint64_t kept = 1000 - std::min<std::uint32_t>(reduction, 1000);
+  return (value / 1000) * kept + (value % 1000) * kept / 1000;
 }
 
 void explore_disjoint(std::size_t index, std::size_t taken,
@@ -174,11 +186,8 @@ void explore_disjoint(std::size_t index, std::size_t taken,
     return;
   }
   --budget;
-  if (best >= required) {
-    return;
-  }
-  if (index == paths.size()) {
-    best = std::max(best, taken);
+  best = std::max(best, taken);
+  if (best >= required || index == paths.size()) {
     return;
   }
   if (taken + (paths.size() - index) <= best) {
@@ -212,12 +221,15 @@ struct DiversityResult {
 DiversityResult maximum_link_disjoint_paths(const std::vector<EligibleRoute>& eligible,
                                             std::size_t ceiling) {
   DiversityResult result;
-  const std::size_t limit = std::min<std::size_t>(eligible.size(), 24);
-  result.considered_paths = limit;
+  result.considered_paths = eligible.size();
+  if (eligible.size() > kDiversitySearchDepth) {
+    result.budget_exhausted = true;
+    return result;
+  }
   std::vector<std::vector<LinkId>> paths;
-  paths.reserve(limit);
-  for (std::size_t i = 0; i < limit; ++i) {
-    paths.push_back(eligible[i].route->spec.path);
+  paths.reserve(eligible.size());
+  for (const EligibleRoute& entry : eligible) {
+    paths.push_back(entry.route->spec.path);
   }
   std::set<LinkId> used;
   std::uint64_t budget = kDiversitySearchBudget;
@@ -293,16 +305,18 @@ bool maintenance_permitted_at(const Device& device, TimestampNs instant,
                          "' declares no maintenance window, so no maintenance change can be "
                          "scheduled";
     } else {
-      TimestampNs next = device.maintenance_windows.front().begin;
+      const MaintenanceWindow* next = nullptr;
       for (const MaintenanceWindow& window : device.maintenance_windows) {
-        if (window.begin > instant && window.begin < next) {
-          next = window.begin;
+        if (window.begin > instant && (next == nullptr || window.begin < next->begin)) {
+          next = &window;
         }
       }
       *blocking_reason = "device '" + device.id.str() +
-                         "' has no maintenance window open at the planning instant (next window "
-                         "begins at " +
-                         std::to_string(next.value()) + ")";
+                         "' has no maintenance window open at the planning instant (" +
+                         (next == nullptr
+                              ? std::string("its last window is over")
+                              : "next window begins at " + std::to_string(next->begin.value())) +
+                         ")";
     }
   }
   return false;
@@ -340,7 +354,9 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
               std::to_string(context.constraints->authority_generation.value())));
     }
   }
-  if (context.evidence != nullptr) {
+  if (context.evidence != nullptr &&
+      (context.constraints == nullptr ||
+       context.constraints->enforced(ConstraintKind::generation_binding))) {
     if (context.evidence->topology_generation != state.topology_generation) {
       violations.push_back(make_violation(
           InvariantId::generation_binding, {EntityRef::global()}, "topology-generation-mismatch",
@@ -390,9 +406,10 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
 
   Permille headroom(0);
   if (context.constraints != nullptr) {
-    if (const ConstraintItem* item =
-            context.constraints->find(ConstraintKind::capacity_headroom)) {
-      headroom = item->headroom;
+    // Every enabled item is an obligation of its own, so the strictest one decides.
+    for (const ConstraintItem* item :
+         context.constraints->all(ConstraintKind::capacity_headroom)) {
+      headroom = std::max(headroom, item->headroom);
     }
   }
 
@@ -408,9 +425,6 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
     const bool check_diversity =
         context.constraints == nullptr ||
         context.constraints->enforced(ConstraintKind::path_diversity);
-    const bool check_contracts =
-        context.constraints == nullptr ||
-        context.constraints->enforced(ConstraintKind::workload_contract);
 
     if (check_connectivity && workload.requirements.require_connectivity && eligible.empty()) {
       violations.push_back(make_violation(
@@ -457,7 +471,7 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
       }
     }
 
-    for (const EligibleRoute& entry : eligible) {
+    for (const EligibleRoute& entry : carrying_routes(state, workload)) {
       const std::uint64_t demand = entry.binding->demand.value();
       for (const LinkId& link_id : entry.route->spec.path) {
         auto [slot, inserted] = link_load.try_emplace(link_id.str(), 0);
@@ -472,8 +486,17 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
         slot->second = total.ok() ? total.value() : std::numeric_limits<std::uint64_t>::max();
       }
     }
+  }
 
-    if (check_contracts && workload.requirements.min_guaranteed_capacity.value() > 0) {
+  // A guarantee is measured against the load of all workloads, so it is decided once
+  // every one of them has been added.
+  if (context.constraints == nullptr ||
+      context.constraints->enforced(ConstraintKind::workload_contract)) {
+    for (const Workload& workload : state.workloads) {
+      if (workload.requirements.min_guaranteed_capacity.value() == 0) {
+        continue;
+      }
+      const std::vector<EligibleRoute> eligible = eligible_routes(state, workload);
       for (const EligibleRoute& entry : eligible) {
         std::uint64_t available = std::numeric_limits<std::uint64_t>::max();
         for (const LinkId& link_id : entry.route->spec.path) {
@@ -525,8 +548,7 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
       const std::uint64_t usable = link.spec.capacity.value() > link.spec.reserved.value()
                                        ? link.spec.capacity.value() - link.spec.reserved.value()
                                        : 0;
-      const auto allowed = checked_mul_u64(usable, 1000 - std::min<std::uint32_t>(headroom.value(), 1000));
-      const std::uint64_t limit = allowed.ok() ? allowed.value() / 1000 : usable;
+      const std::uint64_t limit = reduce_permille(usable, headroom.value());
       if (load > limit) {
         violations.push_back(make_violation(
             InvariantId::capacity_headroom, {EntityRef::of(link.id)}, "link-over-committed",
@@ -544,8 +566,7 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
           device.spec.termination_capacity.value() > device.spec.termination_reserved.value()
               ? device.spec.termination_capacity.value() - device.spec.termination_reserved.value()
               : 0;
-      const auto allowed = checked_mul_u64(usable, 1000 - std::min<std::uint32_t>(headroom.value(), 1000));
-      const std::uint64_t limit = allowed.ok() ? allowed.value() / 1000 : usable;
+      const std::uint64_t limit = reduce_permille(usable, headroom.value());
       if (load > limit) {
         violations.push_back(make_violation(
             InvariantId::capacity_headroom, {EntityRef::of(device.id)}, "device-over-committed",
@@ -591,10 +612,14 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
     }
     std::uint32_t max_domains = 1;
     std::uint32_t permitted = 1;
-    if (const ConstraintItem* item =
-            context.constraints->find(ConstraintKind::change_serialization)) {
-      max_domains = item->max_domains_in_maintenance;
-      permitted = item->max_concurrent_changes;
+    bool first = true;
+    for (const ConstraintItem* item :
+         context.constraints->all(ConstraintKind::change_serialization)) {
+      max_domains = first ? item->max_domains_in_maintenance
+                          : std::min(max_domains, item->max_domains_in_maintenance);
+      permitted = first ? item->max_concurrent_changes
+                        : std::min(permitted, item->max_concurrent_changes);
+      first = false;
     }
     std::size_t domains_in_change = 0;
     for (const FailureDomainId& domain : domains) {
@@ -644,6 +669,19 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
           missing_workload = true;
           continue;
         }
+        // A change takes the routes through its domain out of service, so the domains
+        // in change are looked for on every active binding, in service or not.
+        for (const RouteBinding& binding : workload->bindings) {
+          const Route* route = binding.active ? state.find_route(binding.route) : nullptr;
+          if (route == nullptr) {
+            continue;
+          }
+          for (const FailureDomainId& domain : route_domains(state, *route)) {
+            if (!devices_out_of_service(state, domain).empty()) {
+              contract_change_domains.insert(domain.str());
+            }
+          }
+        }
         const std::vector<EligibleRoute> eligible = eligible_routes(state, *workload);
         for (const EligibleRoute& entry : eligible) {
           const auto total = checked_add_u64(active_demand, entry.binding->demand.value());
@@ -652,9 +690,6 @@ std::vector<Violation> check_invariants(const CurrentStateSnapshot& state,
           for (const FailureDomainId& domain : path_domains) {
             contract_domains.insert(domain.str());
             contract_domain_paths.insert(domain);
-            if (!devices_out_of_service(state, domain).empty()) {
-              contract_change_domains.insert(domain.str());
-            }
           }
           contract_paths.push_back(path_domains);
         }

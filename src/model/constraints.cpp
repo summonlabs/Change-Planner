@@ -97,8 +97,11 @@ Result<void> SafetyConstraints::validate() const {
 }
 
 Digest SafetyConstraints::digest() const {
+  // The same obligations have one digest, in whatever order they were declared.
+  SafetyConstraints canonical = *this;
+  canonical.canonicalize();
   CanonicalEncoder encoder;
-  encode(encoder);
+  canonical.encode(encoder);
   return encoder.digest();
 }
 

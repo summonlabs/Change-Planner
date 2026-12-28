@@ -49,6 +49,28 @@ std::string PlanComparison::explain() const {
   return out;
 }
 
+namespace {
+
+// Names the parts of a step besides its operation that differ. The justification
+// is left out: it records the authority a step was decided under, not the step.
+std::string differing_step_parts(const Step& left, const Step& right) {
+  std::string parts;
+  const auto add = [&parts](bool equal, const char* name) {
+    if (!equal) {
+      parts += parts.empty() ? name : std::string(", ") + name;
+    }
+  };
+  add(left.preconditions == right.preconditions, "preconditions");
+  add(left.postconditions == right.postconditions, "postconditions");
+  add(left.compensation == right.compensation, "compensation");
+  add(left.risk == right.risk, "risk");
+  add(left.estimated_duration == right.estimated_duration, "estimated duration");
+  add(left.windows == right.windows, "windows");
+  return parts;
+}
+
+}  // namespace
+
 PlanComparison compare_plans(const Plan& left, const Plan& right) {
   PlanComparison comparison;
   comparison.left_content = left.content_digest();
@@ -103,6 +125,18 @@ PlanComparison compare_plans(const Plan& left, const Plan& right) {
       difference.left_stage = entry.second->stage;
       difference.right_stage = other->second->stage;
       difference.detail = "scheduled in a different stage";
+      comparison.differences.push_back(std::move(difference));
+    }
+    const std::string parts = differing_step_parts(*entry.second, *other->second);
+    if (!parts.empty()) {
+      StepDifference difference;
+      difference.id = entry.second->id;
+      difference.kind = StepChangeKind::redefined;
+      difference.present_left = true;
+      difference.present_right = true;
+      difference.left_stage = entry.second->stage;
+      difference.right_stage = other->second->stage;
+      difference.detail = "the same operation carries different " + parts;
       comparison.differences.push_back(std::move(difference));
     }
   }

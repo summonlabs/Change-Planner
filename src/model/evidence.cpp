@@ -23,8 +23,11 @@ Result<void> TopologyEvidence::validate() const {
 }
 
 Digest TopologyEvidence::digest() const {
+  // The same evidence has one digest, in whatever order it was collected.
+  TopologyEvidence canonical = *this;
+  canonical.canonicalize();
   CanonicalEncoder encoder;
-  encode(encoder);
+  canonical.encode(encoder);
   return encoder.digest();
 }
 
